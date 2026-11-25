@@ -339,6 +339,12 @@ pub enum MenuResult {
 }
 
 impl Menu {
+    /// Where an item sits, once the menu has been painted (the window tests click it).
+    pub fn item_rect(&self, id: &str) -> Option<Rect> {
+        let i = self.items.iter().position(|it| it.id == id)?;
+        self.rows.get(i).copied()
+    }
+
     pub fn new(id: &str, anchor: Rect, items: Vec<MenuItem>) -> Menu {
         Menu {
             id: id.into(),
@@ -696,6 +702,12 @@ impl Dialog {
         }
         String::new()
     }
+    /// Show a problem in the box (in place of an earlier one), so it can stay open to be put right.
+    pub fn set_error(&mut self, msg: &str) {
+        self.fields.retain(|f| f.id != "error");
+        self.fields.push(Field { id: "error".into(), label: String::new(), kind: FieldKind::Note(msg.into()), rect: Rect::default() });
+    }
+
     /// Every note in the dialog, run together: what it is telling the person.
     pub fn note_text(&self) -> String {
         self.fields

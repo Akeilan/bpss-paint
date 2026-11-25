@@ -65,6 +65,7 @@ const ICONS: &[(&str, &str)] = &[
     ("place", "<rect x='4' y='5' width='16' height='14' rx='1'/><path d='M4 16l5-5 4 4 3-3 4 4'/><circle cx='15' cy='9' r='1.5'/>"),
     ("trace", "<path d='M5 18c2-8 4-12 7-12s5 4 7 12'/><path d='M5 18h14' stroke-dasharray='2 1.5'/>"),
     ("invert", "<circle cx='12' cy='12' r='8'/><path d='M12 4a8 8 0 0 1 0 16z' fill='currentColor'/>"),
+    ("scanner", "<rect x='3' y='12' width='18' height='7' rx='1'/><path d='M5 12l12-6M7 16h4'/><circle cx='17' cy='16' r='.8' fill='currentColor'/>"),
 ];
 
 pub fn load(icons: &mut Icons) {

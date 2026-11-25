@@ -257,6 +257,11 @@ fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], body: &[u8]) {
 /// Fully transparent pixels are normalised to (0,0,0,0) so they compress well and never
 /// leak hidden colour.
 pub fn encode(w: usize, h: usize, rgba: &[u8], level: u32) -> Vec<u8> {
+    encode_meta(w, h, rgba, level, &crate::meta::Meta::default())
+}
+
+/// A PNG carrying the picture's resolution, camera details and colour profile.
+pub fn encode_meta(w: usize, h: usize, rgba: &[u8], level: u32, meta: &crate::meta::Meta) -> Vec<u8> {
     let mut opaque = true;
     let mut palette: Vec<u32> = Vec::new();
     let mut index: HashMap<u32, u8> = HashMap::new();
@@ -359,6 +364,9 @@ pub fn encode(w: usize, h: usize, rgba: &[u8], level: u32) -> Vec<u8> {
     ihdr.extend_from_slice(&(h as u32).to_be_bytes());
     ihdr.extend_from_slice(&[8, ctype, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
+    for (ty, body) in crate::meta::png_chunks(meta) {
+        chunk(&mut out, &ty, &body);
+    }
     if ctype == 3 {
         let mut plte = Vec::with_capacity(palette.len() * 3);
         let mut trns = Vec::new();

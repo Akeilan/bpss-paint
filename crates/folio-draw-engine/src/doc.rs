@@ -7,6 +7,9 @@ use std::collections::HashMap;
 pub const TILE: usize = 64;
 pub const UNDO_BYTES_LIMIT: usize = 1536 << 20;
 pub const UNDO_STEPS_LIMIT: usize = 200;
+/// The widest or tallest a picture may become (D10-04): resize, canvas size, rotate and skew
+/// all refuse to go past it.
+pub const MAX_SIDE: usize = 32768;
 
 pub const BLEND_NORMAL: u8 = 0;
 pub const BLEND_MULTIPLY: u8 = 1;
@@ -149,6 +152,11 @@ pub struct Doc {
     pub emb: String,
     /// Something the opener should tell the user about how the file came in (e.g. "psd-adjustments").
     pub note: String,
+    /// What the file said about itself (resolution, camera details, colour profile), kept for saving.
+    pub meta: crate::meta::Meta,
+    /// The colour erasing, deleting or moving a part leaves on a background with no see-through
+    /// pixels (Paint's colour 2, D10-14). None: always leave it see-through.
+    pub erase_colour: Option<[u8; 4]>,
 }
 
 // ------------------------------------------------------------------ pixel math
@@ -559,6 +567,8 @@ impl Doc {
             clip_h: 0,
             emb: String::new(),
             note: String::new(),
+            meta: Default::default(),
+            erase_colour: None,
         }
     }
 
@@ -1328,6 +1338,38 @@ impl Doc {
     }
 
     /// Delete selected pixels (to transparent) on the active layer, or drop the float.
+    /// What clearing a pixel of the active layer leaves: colour 2 on an opaque bottom layer,
+    /// otherwise nothing (see-through).
+    fn backdrop(&self) -> Option<[u8; 4]> {
+        let c = self.erase_colour?;
+        if self.active != 0 || c[3] == 0 {
+            return None;
+        }
+        let l = self.layers.first()?;
+        if l.px.chunks_exact(4).all(|p| p[3] == 255) {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    /// Clear part `s` (0..1) of a pixel: towards the backdrop colour, or towards see-through.
+    fn clear_px(p: &mut [u8], s: f32, bd: Option<[u8; 4]>) {
+        match bd {
+            Some(b) => {
+                for k in 0..4 {
+                    p[k] = (p[k] as f32 + (b[k] as f32 - p[k] as f32) * s).round() as u8;
+                }
+            }
+            None => {
+                p[3] = (p[3] as f32 * (1.0 - s) + 0.5) as u8;
+                if p[3] == 0 {
+                    p.copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+
     pub fn sel_delete(&mut self) -> bool {
         if let Some(f) = self.float.take() {
             let (a, b, c, d) = f.rect();
@@ -1336,6 +1378,7 @@ impl Doc {
         }
         let Some((x0, y0, x1, y1)) = self.sel_bounds() else { return false };
         self.finish_pending();
+        let bd = self.backdrop();
         self.op_begin();
         self.touch(x0 as i64, y0 as i64, x1 as i64, y1 as i64);
         let li = self.active;
@@ -1344,12 +1387,7 @@ impl Doc {
                 let i = y * self.w + x;
                 let s = self.sel_at(i);
                 if s > 0.0 {
-                    let p = &mut self.layers[li].px[i * 4..i * 4 + 4];
-                    let a = p[3] as f32 * (1.0 - s);
-                    p[3] = (a + 0.5) as u8;
-                    if p[3] == 0 {
-                        p.copy_from_slice(&[0, 0, 0, 0]);
-                    }
+                    Doc::clear_px(&mut self.layers[li].px[i * 4..i * 4 + 4], s, bd);
                 }
             }
         }
@@ -1387,6 +1425,7 @@ impl Doc {
         }
         let mut lifted = None;
         if cut {
+            let bd = self.backdrop();
             self.op_begin();
             self.touch(x0 as i64, y0 as i64, x1 as i64, y1 as i64);
             for y in y0..y1 {
@@ -1394,11 +1433,7 @@ impl Doc {
                     let i = y * self.w + x;
                     let s = self.sel_at(i);
                     if s > 0.0 {
-                        let p = &mut self.layers[li].px[i * 4..i * 4 + 4];
-                        p[3] = (p[3] as f32 * (1.0 - s) + 0.5) as u8;
-                        if p[3] == 0 {
-                            p.copy_from_slice(&[0, 0, 0, 0]);
-                        }
+                        Doc::clear_px(&mut self.layers[li].px[i * 4..i * 4 + 4], s, bd);
                     }
                 }
             }
@@ -1611,7 +1646,11 @@ impl Doc {
             c[3] *= 0.5;
         }
         if tool == TOOL_ERASER {
-            c = [0.0, 0.0, 0.0, 1.0];
+            // erasing a background with no see-through pixels paints colour 2 (D10-14)
+            c = match self.backdrop() {
+                Some(b) => [b[0] as f32 / 255.0, b[1] as f32 / 255.0, b[2] as f32 / 255.0, 2.0],
+                None => [0.0, 0.0, 0.0, 1.0],
+            };
         }
         self.op_begin();
         self.stroke = Some(Stroke {
@@ -1882,7 +1921,10 @@ impl Doc {
                         }
                         let oo = ((y - ty0) * tw + (x - tx0)) * 4;
                         let o = load(&orig[oo..oo + 4]);
-                        let res = if tool == TOOL_ERASER {
+                        let res = if tool == TOOL_ERASER && col[3] > 1.5 {
+                            // towards the backdrop colour
+                            [o[0] + (col[0] - o[0]) * m, o[1] + (col[1] - o[1]) * m, o[2] + (col[2] - o[2]) * m, o[3] + (1.0 - o[3]) * m]
+                        } else if tool == TOOL_ERASER {
                             [o[0], o[1], o[2], o[3] * (1.0 - m)]
                         } else {
                             over(o, [col[0], col[1], col[2], col[3] * m])
@@ -2084,8 +2126,73 @@ impl Doc {
         if bx1 <= bx0 {
             return false;
         }
+        // the soft edge round the region (D10-10): a pixel next to it that is partly the colour
+        // being replaced gets that part changed to the new colour, so no pale ring is left
+        // between the fill and an anti-aliased outline
+        let mut edge: Vec<(usize, [u8; 4])> = Vec::new();
+        if col[3] > 0 {
+            let src: Vec<u8> = px.to_vec();
+            let tgt = [src[start], src[start + 1], src[start + 2], src[start + 3]];
+            let dist = |a: &[u8], b: &[u8; 4]| (0..4).map(|k| (a[k] as i32 - b[k] as i32).abs()).max().unwrap_or(0);
+            let (ex0, ey0, ex1, ey1) = (bx0.saturating_sub(1), by0.saturating_sub(1), (bx1 + 1).min(w), (by1 + 1).min(h));
+            for yy in ey0..ey1 {
+                for xx in ex0..ex1 {
+                    let i = yy * w + xx;
+                    if region[i] || self.sel.as_ref().map(|m| m[i] == 0).unwrap_or(false) {
+                        continue;
+                    }
+                    let mut near = false;
+                    let mut far: (i32, usize) = (-1, i);
+                    for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                        let (nx, ny) = (xx as i64 + dx, yy as i64 + dy);
+                        if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                            continue;
+                        }
+                        let j = ny as usize * w + nx as usize;
+                        if region[j] {
+                            near = true;
+                        } else {
+                            let dd = dist(&src[j * 4..j * 4 + 4], &tgt);
+                            if dd > far.0 {
+                                far = (dd, j);
+                            }
+                        }
+                    }
+                    if !near {
+                        continue;
+                    }
+                    let p = &src[i * 4..i * 4 + 4];
+                    let span = dist(&src[far.1 * 4..far.1 * 4 + 4], &tgt).max(dist(p, &tgt));
+                    if span <= tol {
+                        continue;
+                    }
+                    let a = 1.0 - dist(p, &tgt) as f32 / span as f32;
+                    if a < 0.04 {
+                        continue;
+                    }
+                    let mut o = [0u8; 4];
+                    for k in 0..4 {
+                        o[k] = (p[k] as f32 + a * (col[k] as f32 - tgt[k] as f32)).round().clamp(0.0, 255.0) as u8;
+                    }
+                    edge.push((i, o));
+                }
+            }
+            if !edge.is_empty() {
+                bx0 = bx0.saturating_sub(1);
+                by0 = by0.saturating_sub(1);
+                bx1 = (bx1 + 1).min(w);
+                by1 = (by1 + 1).min(h);
+            }
+        }
         self.op_begin();
         self.touch(bx0 as i64, by0 as i64, bx1 as i64, by1 as i64);
+        for (i, o) in &edge {
+            let s = self.sel_at(*i);
+            let p = &mut self.layers[li].px[i * 4..i * 4 + 4];
+            for k in 0..4 {
+                p[k] = (p[k] as f32 + (o[k] as f32 - p[k] as f32) * s).round() as u8;
+            }
+        }
         let c = load(&col);
         for yy in by0..by1 {
             for xx in bx0..bx1 {
@@ -2550,6 +2657,10 @@ impl Doc {
         if n < 1e-3 || n > 360.0 - 1e-3 {
             return;
         }
+        let (rw, rh) = rotated_size(self.w, self.h, n);
+        if rw > MAX_SIDE || rh > MAX_SIDE {
+            return;
+        }
         self.commit_float();
         self.finish_pending();
         self.snapshot_full();
@@ -2567,7 +2678,7 @@ impl Doc {
     }
 
     pub fn image_resize(&mut self, nw: usize, nh: usize, smooth: bool) {
-        if nw == 0 || nh == 0 || (nw == self.w && nh == self.h) {
+        if nw == 0 || nh == 0 || nw > MAX_SIDE || nh > MAX_SIDE || (nw == self.w && nh == self.h) {
             return;
         }
         self.commit_float();
@@ -2584,6 +2695,10 @@ impl Doc {
     /// Skew by angles in degrees (horizontal then vertical), growing the canvas to fit.
     pub fn image_skew(&mut self, ax: f32, ay: f32) {
         if ax.abs() < 1e-3 && ay.abs() < 1e-3 {
+            return;
+        }
+        let (sw, sh) = skewed_size(self.w, self.h, ax, ay);
+        if sw > MAX_SIDE || sh > MAX_SIDE {
             return;
         }
         self.commit_float();
@@ -2642,7 +2757,7 @@ impl Doc {
 
     /// Change canvas size; anchor (0..1, 0..1) decides where the old image sits.
     pub fn canvas_size(&mut self, nw: usize, nh: usize, ax: f32, ay: f32) {
-        if nw == 0 || nh == 0 || (nw == self.w && nh == self.h) {
+        if nw == 0 || nh == 0 || nw > MAX_SIDE || nh > MAX_SIDE || (nw == self.w && nh == self.h) {
             return;
         }
         self.commit_float();
@@ -2751,6 +2866,15 @@ pub fn crop_px(px: &[u8], w: usize, h: usize, x: i64, y: i64, nw: usize, nh: usi
 }
 
 /// The size of a w x h image rotated by `deg`.
+/// The size a skew by these angles (degrees) gives; huge near ±90°.
+pub fn skewed_size(w: usize, h: usize, ax: f32, ay: f32) -> (usize, usize) {
+    let tx = ax.to_radians().dtan().abs().min(1e6);
+    let ty = ay.to_radians().dtan().abs().min(1e6);
+    let nw = w as f64 + (h as f64 * tx as f64).ceil();
+    let nh = h as f64 + (nw * ty as f64).ceil();
+    (nw.min(1e12) as usize, nh.min(1e12) as usize)
+}
+
 pub fn rotated_size(w: usize, h: usize, deg: f32) -> (usize, usize) {
     let n = deg.rem_euclid(360.0);
     for (k, a) in [0.0f32, 90.0, 180.0, 270.0, 360.0].iter().enumerate() {

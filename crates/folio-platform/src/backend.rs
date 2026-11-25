@@ -147,6 +147,10 @@ impl Host for WinHost {
         if self.wl_clip.is_some() {
             return wl_paste_png();
         }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if self.clip().map(|c| c.get_image().is_err()).unwrap_or(true) {
+            return x_paste_picture();
+        }
         None
     }
     fn set_clipboard_png(&mut self, _png: &[u8]) -> bool {
@@ -224,6 +228,26 @@ fn wl_types() -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_lowercase())
 }
 
+/// Picture types asked for on the clipboard, best first (D10-18).
+#[cfg(all(unix, not(target_os = "macos")))]
+const PICTURE_TYPES: &[&str] = &["image/png", "image/bmp", "image/x-bmp", "image/jpeg", "image/gif", "image/webp", "image/tiff"];
+
+/// A picture file's bytes from the X clipboard in any of the picture types, through xclip
+/// (what arboard reads is PNG only).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn x_paste_picture() -> Option<Vec<u8>> {
+    use std::process::Command;
+    let t = Command::new("xclip").args(["-selection", "clipboard", "-o", "-t", "TARGETS"]).output().ok()?;
+    let types = String::from_utf8_lossy(&t.stdout).to_lowercase();
+    let want = PICTURE_TYPES.iter().find(|w| types.lines().any(|l| l.trim() == **w))?;
+    let out = Command::new("xclip").args(["-selection", "clipboard", "-o", "-t", want]).output().ok()?;
+    if out.stdout.is_empty() {
+        None
+    } else {
+        Some(out.stdout)
+    }
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 fn wl_paste_png() -> Option<Vec<u8>> {
     use std::process::Command;
@@ -231,7 +255,7 @@ fn wl_paste_png() -> Option<Vec<u8>> {
         return None;
     }
     let types = wl_types()?;
-    let want = ["image/png", "image/bmp", "image/jpeg"].into_iter().find(|t| types.contains(t))?;
+    let want = PICTURE_TYPES.iter().find(|t| types.lines().any(|l| l.trim() == **t))?;
     let out = Command::new("wl-paste").arg("--no-newline").arg("--type").arg(want).output().ok()?;
     if out.stdout.is_empty() {
         None

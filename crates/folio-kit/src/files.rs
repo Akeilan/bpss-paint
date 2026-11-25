@@ -38,6 +38,40 @@ pub struct FilePane {
     go: Rect,
     list: Rect,
     pub error: String,
+    /// Refuse a typed name whose ending isn't one of `exts` (instead of changing the ending).
+    pub refuse_other_ext: bool,
+    /// Show names starting with a dot.
+    pub show_hidden: bool,
+    /// The path bar is being typed in (click it; Enter goes there, Escape gives up).
+    path_edit: Option<TextField>,
+    path_rect: Rect,
+}
+
+/// A path tidied without touching the disk: `~` is the home folder, `.` and `..` are taken out.
+pub fn tidy_path(base: &Path, typed: &str) -> PathBuf {
+    let home = folio_platform::home_dir();
+    let p = if typed == "~" {
+        home
+    } else if let Some(rest) = typed.strip_prefix("~/") {
+        home.join(rest)
+    } else if Path::new(typed).is_absolute() {
+        PathBuf::from(typed)
+    } else {
+        base.join(typed)
+    };
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(c);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 impl FilePane {
@@ -57,6 +91,10 @@ impl FilePane {
             go: Rect::default(),
             list: Rect::default(),
             error: String::new(),
+            refuse_other_ext: false,
+            show_hidden: false,
+            path_edit: None,
+            path_rect: Rect::default(),
         };
         if save {
             f.name.focused = true;
@@ -75,7 +113,7 @@ impl FilePane {
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
+                if name.starts_with('.') && !self.show_hidden {
                     continue;
                 }
                 let md = e.metadata().ok();
@@ -103,7 +141,8 @@ impl FilePane {
     }
 
     pub fn enter(&mut self, dir: &Path) {
-        self.dir = dir.to_path_buf();
+        self.dir = tidy_path(Path::new("/"), &dir.to_string_lossy());
+        self.error.clear();
         self.refresh();
     }
 
@@ -117,9 +156,11 @@ impl FilePane {
         let pw = 150.0 * s;
         self.places.clear();
         let mut y = r.y;
+        let mut lit = false;
         for (n, p) in FilePane::places_list() {
             let pr = Rect::new(r.x, y, pw - 10.0 * s, 30.0 * s);
-            if p == self.dir {
+            if p == self.dir && !lit {
+                lit = true;
                 gfx::fill_round(cx.pm, pr, 4.0 * s, t.checked);
             }
             cx.icon("folder", Rect::new(pr.x + 8.0 * s, pr.y + 7.0 * s, 16.0 * s, 16.0 * s));
@@ -137,7 +178,11 @@ impl FilePane {
         let pr = Rect::new(x0 + 36.0 * s, r.y, w - 36.0 * s, 30.0 * s);
         gfx::fill_round(cx.pm, pr, 4.0 * s, t.field);
         gfx::stroke_round(cx.pm, pr, 4.0 * s, t.border, 1.0);
-        cx.label(&self.dir.to_string_lossy(), pr.inset(8.0 * s), 13.0, t.text, false, Align::Left);
+        self.path_rect = pr;
+        match &mut self.path_edit {
+            Some(f) => f.paint(cx, pr),
+            None => cx.label(&self.dir.to_string_lossy(), pr.inset(8.0 * s), 13.0, t.text, false, Align::Left),
+        }
         let bottom_h = if self.save { 46.0 * s } else { 46.0 * s };
         self.list = Rect::new(x0, r.y + 38.0 * s, w, r.h - 38.0 * s - bottom_h);
         let l = self.list;
@@ -196,27 +241,104 @@ impl FilePane {
         cx.label(&b, self.go, 13.0, t.accent.contrast_text(), true, Align::Center);
     }
 
+    fn start_path_edit(&mut self) {
+        let mut f = TextField::new(&self.dir.to_string_lossy());
+        f.focused = true;
+        f.anchor = 0;
+        f.caret = f.text.len();
+        self.name.focused = false;
+        self.path_edit = Some(f);
+    }
+
+    /// Whether the path bar is being typed in.
+    pub fn editing_path(&self) -> bool {
+        self.path_edit.is_some()
+    }
+
     fn choose_save(&mut self) -> FileAction {
         let name = self.name.text.trim().to_string();
         if name.is_empty() {
             self.error = "Type a file name.".into();
             return FileAction::None;
         }
-        let mut p = if Path::new(&name).is_absolute() { PathBuf::from(&name) } else { self.dir.join(&name) };
+        let mut p = tidy_path(&self.dir, &name);
         if p.is_dir() {
             self.enter(&p.clone());
+            self.name.set("");
             return FileAction::None;
         }
         if let Some(e) = self.exts.first() {
             let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if !self.exts.contains(&ext) {
+            if ext.is_empty() {
+                p.set_extension(e);
+            } else if !self.exts.contains(&ext) {
+                if self.refuse_other_ext {
+                    self.error = format!("Can't save .{ext} files here. Use one of: {}.", self.exts.iter().map(|x| format!(".{x}")).collect::<Vec<_>>().join(" "));
+                    return FileAction::None;
+                }
                 p.set_extension(e);
             }
+        }
+        match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() && !d.is_dir() => {
+                self.error = format!("The folder {} isn't there.", d.display());
+                return FileAction::None;
+            }
+            _ => {}
         }
         FileAction::Chosen(p)
     }
 
     pub fn event(&mut self, ev: &Event, host: &mut dyn Host, text: &mut crate::text::Text, s: f32) -> FileAction {
+        if let Some(mut f) = self.path_edit.take() {
+            self.name.focused = self.save;
+            if let Event::Key { key: Key::Escape, down: true, .. } = ev {
+                return FileAction::None;
+            }
+            if let Event::MouseDown { x, y, .. } = ev {
+                if !self.path_rect.contains(*x, *y) {
+                    return self.event(ev, host, text, s);
+                }
+            }
+            match f.event(ev, host, text, s) {
+                FieldResult::Enter => {
+                    let p = tidy_path(&self.dir, f.text.trim());
+                    if p.is_dir() {
+                        self.enter(&p);
+                    } else if !self.save && p.is_file() {
+                        return FileAction::Chosen(p);
+                    } else if self.save && p.parent().map(|d| d.is_dir()).unwrap_or(false) {
+                        self.enter(p.parent().unwrap());
+                        self.name.set(&p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                    } else {
+                        self.error = format!("{} isn't there.", p.display());
+                    }
+                    return FileAction::None;
+                }
+                _ => {
+                    self.name.focused = false;
+                    self.path_edit = Some(f);
+                    return FileAction::None;
+                }
+            }
+        }
+        if let Event::Key { key: Key::Char(c), down: true, mods, .. } = ev {
+            if mods.ctrl && c.eq_ignore_ascii_case(&'h') {
+                self.show_hidden = !self.show_hidden;
+                self.refresh();
+                return FileAction::None;
+            }
+            if mods.ctrl && c.eq_ignore_ascii_case(&'l') {
+                self.start_path_edit();
+                return FileAction::None;
+            }
+        }
+        if let Event::MouseDown { x, y, button: Button::Left, .. } = ev {
+            if self.path_rect.contains(*x, *y) {
+                self.start_path_edit();
+                return FileAction::None;
+            }
+        }
         if self.save {
             match self.name.event(ev, host, text, s) {
                 FieldResult::Enter => return self.choose_save(),
@@ -316,4 +438,20 @@ fn civil(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tidy_tests {
+    use super::*;
+
+    // D10-16
+    #[test]
+    fn typed_paths_are_tidied() {
+        let home = folio_platform::home_dir();
+        assert_eq!(tidy_path(Path::new("/a/b"), "~/x.png"), home.join("x.png"));
+        assert_eq!(tidy_path(Path::new("/a/b"), "~"), home);
+        assert_eq!(tidy_path(Path::new("/a/b"), "../up.png"), PathBuf::from("/a/up.png"));
+        assert_eq!(tidy_path(Path::new("/a/b"), "./c/./d.png"), PathBuf::from("/a/b/c/d.png"));
+        assert_eq!(tidy_path(Path::new("/a/b"), "/abs/../z.png"), PathBuf::from("/z.png"));
+    }
 }

@@ -328,7 +328,11 @@ pub fn documents_dir() -> PathBuf {
 /// folders that exist, and the top of the file system.
 pub fn places() -> Vec<(String, PathBuf)> {
     let home = home_dir();
-    let mut v = vec![("Home".to_string(), home.clone()), ("Documents".to_string(), documents_dir())];
+    let mut v = vec![("Home".to_string(), home.clone())];
+    let docs = documents_dir();
+    if docs != home {
+        v.push(("Documents".to_string(), docs));
+    }
     for d in ["Desktop", "Pictures", "Downloads"] {
         let p = home.join(d);
         if p.is_dir() {

@@ -8,10 +8,12 @@ mod emb;
 mod icons;
 mod letters;
 mod page;
+mod recovery;
 mod ribbon_defs;
 mod settings;
 mod stabilizer;
 mod uitest;
+mod uitest_b10;
 
 use folio_kit::platform::{run, Image, WindowSpec};
 use std::path::PathBuf;
@@ -79,7 +81,20 @@ fn embroider(args: &[String]) -> i32 {
         i += 1;
     }
     let (Some(src), Some(out)) = (src, out) else { return bad("a picture and -o DESIGN are needed") };
-    let Some((hoop, _, _)) = emb::hoop_from(&size) else { return bad(&format!("no hoop fits {size}")) };
+    let ext = std::path::Path::new(&out).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !emb::FORMATS.iter().any(|(e, _)| *e == ext) {
+        return bad(&format!("{out}: the name has to end in one of {}", emb::FORMATS.iter().map(|(e, _)| format!(".{e}")).collect::<Vec<_>>().join(" ")));
+    }
+    if let Some((a, b)) = size.to_lowercase().trim_end_matches("mm").split_once('x') {
+        if a.trim().parse::<f32>().map(|v| v <= 0.0).unwrap_or(false) || b.trim().parse::<f32>().map(|v| v <= 0.0).unwrap_or(false) {
+            return bad(&format!("--size {size}: both sides have to be more than zero"));
+        }
+    }
+    let Some((hoop, hw, hh)) = emb::hoop_from(&size) else { return bad(&format!("no hoop holds {size}; the largest is {}", emb::HOOPS.last().map(|h| h.0).unwrap_or(""))) };
+    if !emb::HOOPS.iter().any(|h| h.0.eq_ignore_ascii_case(&size)) {
+        let _ = (hw, hh);
+        eprintln!("folio-draw: {size} fits the {} hoop; the design is made for that hoop", emb::HOOPS[hoop].0);
+    }
     let mut doc = match app::DrawApp::load(std::path::Path::new(&src)) {
         Ok(d) => d,
         Err(e) => {
@@ -105,7 +120,6 @@ fn embroider(args: &[String]) -> i32 {
             }
         }
     };
-    let ext = out.rsplit('.').next().unwrap_or("pes").to_lowercase();
     let stem: String = std::path::Path::new(&out).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
     let bytes = match emb::write(&plan, &ext, &stem.chars().take(16).collect::<String>(), "20261106") {
         Ok(b) => b,
@@ -156,17 +170,29 @@ fn main() {
             "--embroider" => std::process::exit(embroider(&args[i + 1..])),
             "--convert" => {
                 let (Some(a), Some(b)) = (args.get(i + 1), args.get(i + 2)) else {
+                    eprintln!("folio-draw: --convert needs the picture to read and the file to write\n");
                     usage();
                     std::process::exit(2);
                 };
                 let r = app::DrawApp::load(std::path::Path::new(a)).and_then(|mut d| {
-                    let f = folio_draw_engine::files::Format::from_name(b);
+                    let f = folio_draw_engine::files::Format::for_saving(b, &d)?;
                     let bytes = folio_draw_engine::files::save(&mut d, f, [255, 255, 255]);
-                    folio_kit::platform::atomic_write(std::path::Path::new(b), &bytes)
+                    folio_kit::platform::atomic_write(std::path::Path::new(b), &bytes)?;
+                    Ok(d)
                 });
-                if let Err(e) = r {
-                    eprintln!("{e}");
-                    std::process::exit(1);
+                match r {
+                    Ok(d) => {
+                        // what the file couldn't keep, said on the side (D10-13, D10-19)
+                        if !d.note.is_empty() {
+                            if let Some(n) = app::note_words(&d.note) {
+                                eprintln!("folio-draw: {n}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("folio-draw: {e}");
+                        std::process::exit(1);
+                    }
                 }
                 return;
             }
@@ -195,8 +221,12 @@ fn main() {
                 }
             }
             "--headless" => headless = true,
-            a if !a.starts_with("--") => file = Some(PathBuf::from(a)),
-            _ => {}
+            a if !a.starts_with('-') || a == "-" => file = Some(PathBuf::from(a)),
+            a => {
+                eprintln!("folio-draw: there is no option {a}\n");
+                usage();
+                std::process::exit(2);
+            }
         }
         i += 1;
     }
@@ -222,6 +252,10 @@ fn main() {
     }
     if let Some(d) = clip_dir {
         a.clip = Some(clip::ClipRelay::new(d));
+    }
+    if a.test.is_none() && a.clip.is_none() && a.dialog.is_none() {
+        a.show_notes();
+        a.offer_recovery();
     }
     if headless {
         let mut frame = Vec::new();

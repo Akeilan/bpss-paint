@@ -22,9 +22,13 @@ GTK version in 1.11.0 and does everything that one did.
   package to install when neither tool is there.
 - **Layers**: any number, with opacity, blend modes, groups and real transparency.
 - **Pictures**: colour adjustments, remove background, and a history pane.
-- **Files**: PNG, JPEG, BMP, GIF, WebP, TIFF, Windows icons, Photoshop PSD and OpenRaster (.ora,
-  which keeps the layers). An animated GIF or WebP opens with one frame per layer. Every codec is
-  Folio's own: no image library.
+- **Files**: PNG, JPEG, BMP, GIF, WebP, TIFF (including fax and JPEG-compressed pages, every
+  page a layer), Windows icons, Photoshop PSD and OpenRaster (.ora, which keeps the layers). An
+  animated GIF or WebP opens with one frame per layer and saves back as an animation. A photo keeps
+  its camera details, resolution and colour profile. Every codec is Folio's own: no image library.
+- **Safety**: saving never damages the old file, follows links and keeps permissions; replacing
+  another file asks first; a recovery copy is kept every two minutes and offered back if Draw
+  stops before saving.
 - **Printing and pages**: page setup lays a picture across sheets, with a print preview.
 - **Embroidery**: a picture becomes editable shapes with fill, satin and running stitches;
   lettering from a font, envelopes, node editing, a density view and a stitch-out simulator. Saves
@@ -33,6 +37,33 @@ GTK version in 1.11.0 and does everything that one did.
   the stitching stays where it was on the fabric.
 
 Everything stays on this computer: no cloud, no sign-in, no telemetry.
+
+## What's new in 1.14.0
+
+- The arrows under Select, Brushes and Paste open their menus again: free-form, polygon and
+  magic-wand selection, the brush kinds and Paste as new layer are back.
+- Pictures with frames save as animated GIF and WebP.
+- Save As asks before replacing another file, and takes `.tif` and `.jpeg`; an ending Draw can't
+  write is refused instead of quietly becoming PNG.
+- Resize, canvas size, rotate, skew and paste check the size and the free memory first, and say
+  so. A recovery copy is kept while there are unsaved changes.
+- The selection outline is the size dragged; one click clears it.
+- After typing text, the picture stays the layer you draw, select and delete on.
+- Erasing or moving part of a picture with no see-through pixels leaves colour 2, as Paint does.
+- Fill reaches into anti-aliased edges, so no pale ring is left.
+- Fax and JPEG TIFFs open; every page of a multi-page TIFF is a layer.
+- Scroll bars; the whole picture stays in view when a pane opens or a crop is undone; zoomed far
+  out, thin lines stay lines; gridlines at every zoom.
+- Saving says what a file can't keep (layers, editable text, a non-square icon) and keeps a
+  photo's details. Damaged files are opened with a word about it.
+- The File page: a path can be typed (Ctrl+L), `~` is the home folder, Ctrl+H shows hidden files,
+  the folder icons are back and errors are in plain words.
+- Print offers Save as PDF, printer or not. Looking for a scanner no longer freezes the window.
+- Set as background keeps its own copy, so the desktop doesn't lose it.
+- Paste takes JPEG, GIF, WebP, BMP and TIFF from the clipboard on X11 (with `xclip`).
+- History names every layer action; Properties counts the undo steps right.
+- Command line: an unknown option, a type Draw can't write or a size of zero is an error that
+  says so.
 
 ## Layout
 

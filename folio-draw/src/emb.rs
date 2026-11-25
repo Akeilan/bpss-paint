@@ -640,6 +640,11 @@ pub fn convert_layer(doc: &mut Doc, params: &Value) -> Result<(usize, usize), St
         let label = thread_label(&list[0]["thread"]);
         add_shape_layer(doc, &label, &spec);
     }
+    // the picture has done its work: hide it, so what shows is what will be sewn (D10-25)
+    if let Some(l) = doc.layers.iter().position(|l| l.id == src) {
+        let (op, blend, delay) = (doc.layers[l].opacity, doc.layers[l].blend, doc.layers[l].delay_ms);
+        doc.layer_set_props(l, None, op, false, blend, delay, true);
+    }
     doc.group_since(mark, "Convert to shapes");
     Ok((n, colours))
 }

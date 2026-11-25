@@ -3,6 +3,7 @@
 
 pub mod adjust;
 pub mod bmp;
+pub mod ccitt;
 pub mod deflate;
 pub mod doc;
 pub mod cutout;
@@ -10,6 +11,7 @@ pub mod emb;
 pub mod gif;
 pub mod ico;
 pub mod jpeg;
+pub mod meta;
 pub mod ora;
 pub mod png;
 pub mod psd;

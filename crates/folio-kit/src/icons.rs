@@ -10,8 +10,14 @@ pub struct Icons {
 }
 
 impl Icons {
+    /// With the few icons the toolkit's own parts draw (the file pane's folders and Up button);
+    /// an app may register its own under the same names.
     pub fn new() -> Icons {
-        Icons { sources: HashMap::new(), cache: HashMap::new() }
+        let mut i = Icons { sources: HashMap::new(), cache: HashMap::new() };
+        for (name, body) in KIT_ICONS {
+            i.add(name, &format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='24' height='24' fill='none' stroke='currentColor' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'>{body}</svg>"));
+        }
+        i
     }
 
     /// Register an icon's SVG source under a name.
@@ -43,6 +49,12 @@ impl Icons {
         }
     }
 }
+
+const KIT_ICONS: &[(&str, &str)] = &[
+    ("folder", "<path d='M3 7a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'/>"),
+    ("arrow-up", "<path d='M12 19V5M6 11l6-6 6 6'/>"),
+    ("file", "<path d='M6 3h8l4 4v14H6z'/><path d='M14 3v4h4'/>"),
+];
 
 impl Default for Icons {
     fn default() -> Self {

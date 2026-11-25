@@ -35,10 +35,22 @@ pub fn detect_background(img: &Img) -> Option<[u8; 3]> {
     if ch[0].len() * 2 < total {
         return None;
     }
+    let n = ch[0].len();
+    let border: Vec<[u8; 3]> = (0..n).map(|i| [ch[0][i], ch[1][i], ch[2][i]]).collect();
     let mut out = [0u8; 3];
     for k in 0..3 {
         ch[k].sort_unstable();
         out[k] = ch[k][ch[k].len() / 2];
+    }
+    // a border that doesn't agree (a dithered or patterned edge, D10-25): the work is drawn on
+    // paper, so white is the fabric when the border has white in it
+    let near = |a: &[u8; 3], b: &[u8; 3]| (0..3).all(|k| (a[k] as i32 - b[k] as i32).abs() <= 40);
+    let agree = border.iter().filter(|c| near(c, &out)).count();
+    if agree * 4 < n * 3 {
+        let white = [255u8, 255, 255];
+        if border.iter().filter(|c| c.iter().all(|&v| v >= 230)).count() * 5 >= n {
+            return Some(white);
+        }
     }
     Some(out)
 }

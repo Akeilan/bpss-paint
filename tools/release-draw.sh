@@ -21,6 +21,8 @@ if [ -z "${INSTALLED_ONLY:-}" ]; then
   (cd $R && rm -rf /tmp/draw-hl-src && DISPLAY= WAYLAND_DISPLAY= timeout 300 ./target/release/folio-draw --ui-test /tmp/draw-hl-src --headless | grep -E "^FAIL|passed" | sed 's/^/no display: /')
   echo "== the command line (source)"
   (cd $R && D=$(mktemp -d) && ./target/release/folio-draw --embroider $PIC -o $D/cli.pes --size 4x4 --colours 4 | tail -1 && ./target/release/folio-draw --convert $PIC $D/cli.ora && echo "  --convert wrote $(stat -c%s $D/cli.ora) bytes of OpenRaster")
+  # backlog 10: what the command line refuses, and says why
+  (cd $R && D=$(mktemp -d); ./target/release/folio-draw --convert $PIC $D/x.pdf 2>$D/e; c1=$?; ./target/release/folio-draw --bogus 2>/dev/null >/dev/null; c2=$?; ./target/release/folio-draw --embroider $PIC -o $D/x.bad 2>/dev/null; c3=$?; [ $c1 = 1 ] && [ $c2 = 2 ] && [ $c3 = 2 ] && [ ! -e $D/x.pdf ] && grep -q "can't save .pdf" $D/e && echo "  refusals: ok" || echo "FAIL refusals: $c1 $c2 $c3")
 fi
 echo "== debs"
 FV=$(sed -n 's/^Version: //p' $R/packaging-fonts/DEBIAN/control)

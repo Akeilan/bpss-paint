@@ -118,6 +118,8 @@ enum Drag {
     Lasso(Vec<Pt>),
     Move { start: Pt, orig: (i32, i32) },
     Pan { start: (f32, f32), scroll: (f32, f32) },
+    /// A scroll bar's thumb being dragged (D10-15): which bar, and where in the thumb it was held.
+    Scroll { vertical: bool, grab: f32 },
     PendMove { start: Pt, orig: Pending },
     PendResize { handle: usize, orig: Pending },
     EmbMove { start: (f32, f32), last: (f32, f32) },
@@ -152,6 +154,8 @@ pub enum BackPage {
     ExportStitches,
     ImportStitches,
     PlacePicture,
+    /// Print's "Save as PDF" (D10-24).
+    SavePdf,
 }
 
 pub struct Back {
@@ -246,6 +250,13 @@ pub struct DrawApp {
     pub stitch_out: Option<usize>,
     pub full_screen: bool,
     stitch_due: Option<Duration>,
+    /// When the next recovery copy is due (D10-04); None while there is nothing unsaved.
+    recovery_due: Option<Duration>,
+    recovery_written: bool,
+    /// The copy offered at start, waiting for an answer.
+    pub left: Option<crate::recovery::Left>,
+    /// The name a recovered picture had, shown until it is saved.
+    recovered_name: Option<String>,
     stitch_cache: Option<(u64, Vec<([u8; 3], Vec<(f32, f32)>)>)>,
     pub export_ext: String,
     /// The selected embroidery object: (layer, object id).
@@ -289,6 +300,15 @@ pub struct DrawApp {
     pub rulers: bool,
     side_hits: Vec<(String, Rect)>,
     view: Option<sk::Pixmap>,
+    /// Bumped whenever the cached picture changes, so the shrunken copy knows to follow.
+    view_gen: u64,
+    /// The picture shrunk by 2^k for views under 50 % (D10-26): (k, view_gen, pixels).
+    pub mip: Option<(u32, u64, sk::Pixmap)>,
+    /// The view shows the whole picture: keep it so when the space for it changes (D10-15).
+    pub at_fit: bool,
+    /// The scroll bars' tracks and thumbs, from the last paint, in window coordinates.
+    pub hbar: Option<(Rect, Rect)>,
+    pub vbar: Option<(Rect, Rect)>,
     drag: Option<Drag>,
     pub mods: Mods,
     pub mouse: (f32, f32),
@@ -298,9 +318,13 @@ pub struct DrawApp {
     pub flash: Option<(String, Duration)>,
     /// A scan or a camera snap running on a worker thread (D4-01).
     pub capture: Option<CaptureJob>,
+    /// The search for scanners and cameras, running on the side.
+    device_search: Option<std::sync::mpsc::Receiver<Vec<folio_kit::platform::capture::Device>>>,
     /// What the From a scanner or camera dialog is choosing between.
     pub devices: Vec<folio_kit::platform::capture::Device>,
     then: Option<After>,
+    /// A file the person picked that is already there, waiting for "Replace?" (D10-03).
+    pub replace_target: Option<PathBuf>,
     pub after: Option<After>,
     pub res: Option<Res>,
     pm: Option<sk::Pixmap>,
@@ -352,6 +376,10 @@ impl DrawApp {
             stitch_out: None,
             full_screen: false,
             stitch_due: None,
+            recovery_due: None,
+            recovery_written: false,
+            left: None,
+            recovered_name: None,
             stitch_cache: None,
             export_ext: "pes".into(),
             emb_sel: None,
@@ -394,12 +422,19 @@ impl DrawApp {
             code: 0,
             flash: None,
             capture: None,
+            device_search: None,
             devices: Vec::new(),
             then: None,
+            replace_target: None,
             after: None,
             res: Some(Res { text: Text::bundled(), icons }),
             pm: None,
             fitted: false,
+            view_gen: 0,
+            mip: None,
+            at_fit: true,
+            hbar: None,
+            vbar: None,
             test: None,
             clip: None,
             settings,
@@ -474,7 +509,90 @@ impl DrawApp {
     }
 
     pub fn doc_name(&self) -> String {
+        if let (None, Some(n)) = (&self.path, &self.recovered_name) {
+            return format!("{n} (recovered)");
+        }
         self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into())
+    }
+
+    /// Whether the picture can become w × h: no side past the limit, and room for it in memory
+    /// (D10-04). The error says why not, in words.
+    pub fn fits(&self, w: usize, h: usize) -> Result<(), String> {
+        use folio_draw_engine::doc::MAX_SIDE;
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+            return Err(format!("That would make the picture {w} × {h} pixels; width and height go from 1 to {MAX_SIDE}."));
+        }
+        // every layer at the new size, what is shown on screen, and working room while it changes
+        let need = (w as u64) * (h as u64) * 4 * (self.doc.layers.len().max(1) as u64 + 3);
+        let have = folio_kit::platform::setting("FOLIO_DRAW_MEMORY").and_then(|v| v.parse::<u64>().ok()).or_else(folio_kit::platform::memory_free);
+        if let Some(free) = have {
+            if need > free / 10 * 9 {
+                let gb = |b: u64| if b >= 1 << 30 { format!("{:.1} GB", b as f64 / (1u64 << 30) as f64) } else { format!("{} MB", b >> 20) };
+                return Err(format!("That would make the picture {w} × {h} pixels, which needs about {} of memory; this computer has {} free. Try a smaller size.", gb(need), gb(free)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Put a box back up with a problem shown, keeping what was typed (D10-21).
+    fn redo_dialog(&mut self, mut d: Dialog, msg: &str) {
+        d.set_error(msg);
+        self.dialog = Some(d);
+    }
+
+    /// Tell the person what the opener noticed about the file just opened (D10-11, D10-19).
+    pub fn show_notes(&mut self) {
+        if let Some(w) = note_words(&self.doc.note) {
+            self.flash_long(&w, 8);
+        }
+        self.doc.note.clear();
+    }
+
+    /// Offer a copy left by a Draw that stopped without saving (called once at start).
+    pub fn offer_recovery(&mut self) {
+        let Some(l) = crate::recovery::left_behind().into_iter().next() else { return };
+        let name = if l.from.is_empty() { "an unsaved picture".to_string() } else { format!("\"{}\"", Path::new(&l.from).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()) };
+        self.dialog = Some(
+            Dialog::new("recover", "Recover your picture?")
+                .note(&format!("Folio Draw closed before {name} was saved. A copy from {} was kept.", l.when))
+                .button("open", "Open the Copy")
+                .button("discard", "Throw It Away")
+                .button("later", "Later"),
+        );
+        self.left = Some(l);
+    }
+
+    /// Keep the recovery copy in step: due two minutes after the first unsaved change, gone
+    /// once nothing is unsaved.
+    fn recovery_tick(&mut self, write: bool) {
+        if !self.dirty() {
+            if self.recovery_written {
+                crate::recovery::clear();
+                self.recovery_written = false;
+            }
+            self.recovery_due = None;
+            return;
+        }
+        match self.recovery_due {
+            None => self.recovery_due = Some(self.now + crate::recovery::EVERY),
+            Some(due) if write && self.now >= due => {
+                // not in the middle of something: a drag, a floating selection, an open box
+                if self.drag.is_none() && self.doc.float.is_none() && self.pending.is_none() && self.dialog.is_none() {
+                    let from = self.path.clone();
+                    if crate::recovery::write(&mut self.doc, from.as_deref()).is_ok() {
+                        self.recovery_written = true;
+                    }
+                    self.recovery_due = Some(self.now + crate::recovery::EVERY);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Write the recovery copy now (the window tests).
+    pub fn recovery_now(&mut self) {
+        self.recovery_due = Some(self.now);
+        self.recovery_tick(true);
     }
 
     pub fn window_title(&self) -> String {
@@ -488,7 +606,12 @@ impl DrawApp {
         let sw = if (self.show_layers || self.show_history) && self.back.is_none() { 230.0 * s } else { 0.0 };
         self.side = Rect::new(self.w - sw, top, sw, self.bar.y - top);
         let ru = if self.rulers { 18.0 * s } else { 0.0 };
+        let was = self.canvas;
         self.canvas = Rect::new(ru, top + ru, (self.w - sw - ru).max(10.0), (self.bar.y - top - ru).max(10.0));
+        // a whole-picture view stays whole when a pane opens or the window changes size
+        if self.at_fit && self.fitted && (was.w != self.canvas.w || was.h != self.canvas.h) {
+            self.fit();
+        }
     }
 
     // ---------------- view ----------------
@@ -506,6 +629,7 @@ impl DrawApp {
         let z = ((self.canvas.w - 40.0 * self.s) / w).min((self.canvas.h - 40.0 * self.s) / h).min(1.0).max(0.01);
         self.zoom = z;
         self.center();
+        self.at_fit = true;
     }
 
     fn center(&mut self) {
@@ -515,10 +639,29 @@ impl DrawApp {
 
     pub fn set_zoom(&mut self, z: f32, anchor: Option<(f32, f32)>) {
         let z = z.clamp(0.02, 32.0);
+        self.at_fit = false;
         let (ax, ay) = anchor.unwrap_or((self.canvas.cx(), self.canvas.cy()));
         let p = self.to_doc(ax, ay);
         self.zoom = z;
         self.scroll = (p.0 - (ax - self.canvas.x) / z, p.1 - (ay - self.canvas.y) / z);
+    }
+
+    /// Scroll so a bar's thumb starts at `start` (window coordinates along the bar).
+    fn scroll_to_thumb(&mut self, vertical: bool, start: f32) {
+        let Some((track, thumb)) = (if vertical { self.vbar } else { self.hbar }) else { return };
+        let (t0, tl, th, doc_len, view_len) = if vertical {
+            (track.y, track.h, thumb.h, self.doc.h as f32, self.canvas.h / self.zoom)
+        } else {
+            (track.x, track.w, thumb.w, self.doc.w as f32, self.canvas.w / self.zoom)
+        };
+        let room = (tl - th).max(1.0);
+        let v = ((start - t0) / room * (doc_len - view_len)).clamp(0.0, (doc_len - view_len).max(0.0));
+        if vertical {
+            self.scroll.1 = v;
+        } else {
+            self.scroll.0 = v;
+        }
+        self.at_fit = false;
     }
 
     fn zoom_step(&mut self, dir: i32, anchor: Option<(f32, f32)>) {
@@ -537,6 +680,7 @@ impl DrawApp {
         }
         let Some(v) = self.view.as_mut() else { return };
         while let Some((x0, y0, x1, y1)) = self.doc.comp_update() {
+            self.view_gen = self.view_gen.wrapping_add(1);
             let data = v.data_mut();
             for y in y0..y1 {
                 let o = (y * self.doc.w + x0) * 4;
@@ -572,6 +716,8 @@ impl DrawApp {
         if self.after.is_some() && self.dialog.is_none() {
             self.run_after(host);
         }
+        self.recovery_tick(false);
+        self.doc.erase_colour = Some(self.c2);
         host.set_title(&self.window_title());
         host.redraw();
     }
@@ -598,6 +744,8 @@ impl DrawApp {
             }
             Event::Tick => {
                 self.poll_capture();
+                self.poll_devices();
+                self.recovery_tick(true);
                 if let (Some(at), Some(due)) = (self.stitch_out, self.stitch_due) {
                     if self.now >= due {
                         // 400 stitches a minute, ten times over: about 67 commands a tick at 40 ms
@@ -705,8 +853,11 @@ impl DrawApp {
                 }
                 MenuResult::Closed => {
                     self.menu = None;
-                    if !matches!(ev, Event::MouseDown { .. }) {
-                        return;
+                    // a click away from a menu only closes it, unless it lands on another
+                    // control (D10-08): never a stroke or a selection on the picture
+                    match ev {
+                        Event::MouseDown { x, y, .. } if !self.canvas.contains(*x, *y) => {}
+                        _ => return,
                     }
                 }
                 MenuResult::None => return,
@@ -767,9 +918,11 @@ impl DrawApp {
                     self.zoom_step(if *dy > 0.0 { 1 } else { -1 }, Some(self.mouse));
                 } else if self.mods.shift {
                     self.scroll.0 -= dy * 40.0 / self.zoom;
+                    self.at_fit = false;
                 } else {
                     self.scroll.0 -= dx * 40.0 / self.zoom;
                     self.scroll.1 -= dy * 40.0 / self.zoom;
+                    self.at_fit = false;
                 }
             }
             _ => {}
@@ -888,6 +1041,7 @@ impl DrawApp {
                 } else {
                     self.scroll.0 += dx as f32 * 20.0 / self.zoom;
                     self.scroll.1 += dy as f32 * 20.0 / self.zoom;
+                    self.at_fit = false;
                 }
             }
             Key::Escape if self.pending.is_some() && self.drag.is_none() => {
@@ -948,14 +1102,34 @@ impl DrawApp {
             let (x0, y0) = (f.x as f32, f.y as f32);
             return p.0 >= x0 && p.1 >= y0 && p.0 < x0 + f.w as f32 && p.1 < y0 + f.h as f32;
         }
+        // sel_bounds is (x0, y0, x1, y1) (D10-05)
         match self.doc.sel_bounds() {
-            Some((x, y, w, h)) => p.0 >= x as f32 && p.1 >= y as f32 && p.0 < (x + w) as f32 && p.1 < (y + h) as f32,
+            Some((x0, y0, x1, y1)) => p.0 >= x0 as f32 && p.1 >= y0 as f32 && p.0 < x1 as f32 && p.1 < y1 as f32,
             None => false,
         }
     }
 
     fn press(&mut self, x: f32, y: f32, button: Button, clicks: u32) {
         let p = self.to_doc(x, y);
+        // the scroll bars sit over the edges of the picture's space (D10-15)
+        if button == Button::Left {
+            for vertical in [false, true] {
+                let bar = if vertical { self.vbar } else { self.hbar };
+                if let Some((track, thumb)) = bar {
+                    if track.contains(x, y) {
+                        let at = if vertical { y } else { x };
+                        let (t0, tl) = if vertical { (thumb.y, thumb.h) } else { (thumb.x, thumb.w) };
+                        if at >= t0 && at <= t0 + tl {
+                            self.drag = Some(Drag::Scroll { vertical, grab: at - t0 });
+                        } else {
+                            // a page towards the click
+                            self.scroll_to_thumb(vertical, if at < t0 { t0 - tl } else { t0 + tl });
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if self.playing.take().is_some() {
             return;
         }
@@ -1215,7 +1389,9 @@ impl DrawApp {
             }
             Some(Drag::Pan { start, scroll }) => {
                 self.scroll = (scroll.0 - (x - start.0) / self.zoom, scroll.1 - (y - start.1) / self.zoom);
+                self.at_fit = false;
             }
+            Some(Drag::Scroll { vertical, grab }) => self.scroll_to_thumb(vertical, if vertical { y } else { x } - grab),
             None => {}
         }
     }
@@ -1289,6 +1465,12 @@ impl DrawApp {
             }
             Drag::Select { a, .. } => {
                 let b = self.to_doc(x, y);
+                // a click without a drag clears the selection (D10-08), as Paint does
+                let (sa, sb) = (self.to_screen(a), (x, y));
+                if (sa.0 - sb.0).abs() < 3.0 && (sa.1 - sb.1).abs() < 3.0 {
+                    self.doc.sel_none();
+                    return;
+                }
                 let (x0, y0) = (a.0.min(b.0).max(0.0).floor(), a.1.min(b.1).max(0.0).floor());
                 let (x1, y1) = (a.0.max(b.0).min(self.doc.w as f32).ceil(), a.1.max(b.1).min(self.doc.h as f32).ceil());
                 if x1 - x0 >= 1.0 && y1 - y0 >= 1.0 {
@@ -1316,7 +1498,7 @@ impl DrawApp {
                 }
             }
             Drag::Move { .. } => self.doc.label_last("Move"),
-            Drag::Pan { .. } => {}
+            Drag::Pan { .. } | Drag::Scroll { .. } => {}
         }
     }
 
@@ -1974,12 +2156,18 @@ impl DrawApp {
             return;
         }
         match id {
-            "undo" => {
-                self.doc.commit_float();
-                self.doc.undo();
-            }
-            "redo" => {
-                self.doc.redo();
+            "undo" | "redo" => {
+                let was = (self.doc.w, self.doc.h);
+                if id == "undo" {
+                    self.doc.commit_float();
+                    self.doc.undo();
+                } else {
+                    self.doc.redo();
+                }
+                // a crop or resize taken back: show the whole picture again (D10-15)
+                if (self.doc.w, self.doc.h) != was {
+                    self.fit();
+                }
             }
             "copy" | "cut" => {
                 self.doc.commit_float();
@@ -2160,30 +2348,34 @@ impl DrawApp {
                 self.doc.commit_float();
                 let n = self.doc.layers.len() + 1;
                 self.doc.layer_add(&format!("Layer {n}"));
+                self.doc.label_last("New layer");
                 self.show_layers = true;
             }
             "layer.dup" => {
                 self.doc.layer_duplicate();
+                self.doc.label_last("Duplicate layer");
             }
             "layer.delete" => {
-                if self.doc.layers.len() > 1 {
-                    self.doc.layer_delete();
+                if self.doc.layers.len() > 1 && self.doc.layer_delete() {
+                    self.doc.label_last("Delete layer");
                 }
             }
             "layer.up" => {
                 let a = self.doc.active;
-                if a + 1 < self.doc.layers.len() {
-                    self.doc.layer_move(a, a + 1);
+                if a + 1 < self.doc.layers.len() && self.doc.layer_move(a, a + 1) {
+                    self.doc.label_last("Move layer up");
                 }
             }
             "layer.down" => {
                 let a = self.doc.active;
-                if a > 0 {
-                    self.doc.layer_move(a, a - 1);
+                if a > 0 && self.doc.layer_move(a, a - 1) {
+                    self.doc.label_last("Move layer down");
                 }
             }
             "layer.merge" => {
-                self.doc.layer_merge_down();
+                if self.doc.layer_merge_down() {
+                    self.doc.label_last("Merge down");
+                }
             }
             "layer.props" => {
                 let a = self.doc.active;
@@ -2221,7 +2413,10 @@ impl DrawApp {
                 }
             }
             "layer.flatten" => {
-                self.doc.flatten();
+                if self.doc.layers.len() > 1 {
+                    self.doc.flatten();
+                    self.doc.label_last("Flatten");
+                }
             }
             "pane.layers" => self.show_layers = !self.show_layers,
             "view.grid" => self.gridlines = !self.gridlines,
@@ -2274,14 +2469,14 @@ impl DrawApp {
                     mm.1,
                     self.doc.layers.len(),
                     if self.doc.layers.len() == 1 { "" } else { "s" },
-                    self.doc.history().1.len(),
-                    if self.doc.history().1.len() == 1 { "" } else { "s" }
+                    self.doc.history().0.len(),
+                    if self.doc.history().0.len() == 1 { "" } else { "s" }
                 );
                 self.dialog = Some(Dialog::new("properties", "Picture properties").note(&note).button("ok", "Close"));
             }
             "pane.history" => self.show_history = !self.show_history,
             "wallpaper" => {
-                match self.file_for_sending("png") {
+                match self.file_for_background() {
                     Ok(f) => match folio_kit::platform::set_wallpaper(&f) {
                         Ok(()) => self.flash("The picture is now the desktop's background."),
                         Err(e) => self.flash(&e),
@@ -2322,12 +2517,10 @@ impl DrawApp {
                 );
             }
             "print" => {
+                // "Save as PDF" is always there, a printer or not (D10-24)
                 let printers = folio_kit::platform::printers();
-                if printers.is_empty() {
-                    self.flash("No printer is set up on this computer.");
-                    return;
-                }
-                let names: Vec<&str> = printers.iter().map(|p| p.as_str()).collect();
+                let mut names: Vec<&str> = printers.iter().map(|p| p.as_str()).collect();
+                names.push(SAVE_AS_PDF);
                 self.printers = printers.clone();
                 self.dialog = Some(
                     Dialog::new("print", "Print")
@@ -2733,31 +2926,16 @@ impl DrawApp {
                     self.flash("A picture is already on its way in.");
                     return;
                 }
-                let devs = capture::devices();
-                if devs.is_empty() {
-                    let msg = if !capture::have_scanner_support() && !capture::have_camera_support() {
-                        format!("{} {}", capture::scanner_missing(), capture::camera_missing())
-                    } else if !capture::have_scanner_support() {
-                        capture::scanner_missing()
-                    } else if !capture::have_camera_support() {
-                        capture::camera_missing()
-                    } else {
-                        capture::nothing_found()
-                    };
-                    self.dialog = Some(Dialog::new("info", "From a scanner or camera").note(&msg).button("ok", "Close"));
+                if self.device_search.is_some() {
                     return;
                 }
-                let names: Vec<String> = devs.iter().map(|d| format!("{} ({})", d.name, if d.kind == capture::Kind::Scanner { "scanner" } else { "camera" })).collect();
-                self.devices = devs;
-                self.dialog = Some(
-                    Dialog::new("from-device", "From a scanner or camera")
-                        .choice("device", "Device", &names.iter().map(|s| s.as_str()).collect::<Vec<_>>(), 0)
-                        .choice("dpi", "Scan at", &["150 dpi", "300 dpi", "600 dpi"], 1)
-                        .check("colour", "In colour (off scans in grey)", true)
-                        .note("A camera is read straight away; a scanner takes as long as the page does. The window keeps working while it comes in.")
-                        .button("ok", "Get the Picture")
-                        .button("cancel", "Cancel"),
-                );
+                // looking can take seconds (scanimage asks every scanner): do it on the side (D10-24)
+                let (tx, rx) = std::sync::mpsc::channel();
+                folio_kit::platform::spawn("folio-devices", move || {
+                    let _ = tx.send(capture::devices());
+                });
+                self.device_search = Some(rx);
+                self.flash_long("Looking for scanners and cameras…", 30);
             }
             "close" => self.request(After::Close),
             _ => {}
@@ -2803,7 +2981,13 @@ impl DrawApp {
                 self.doc.text_layer_set(i, &spec, Some((x, y, w as usize, h as usize, &data, w as usize * 4)));
             }
             _ => {
-                self.doc.text_layer_add("Text", &spec, x, y, w as usize, h as usize, &data, w as usize * 4);
+                // the layer below stays the one drawn on, selected and moved (D10-06); the
+                // text stays editable with the Text tool
+                let below = self.doc.active;
+                let at = self.doc.text_layer_add("Text", &spec, x, y, w as usize, h as usize, &data, w as usize * 4);
+                if at > 0 && below < at {
+                    self.doc.active = below;
+                }
             }
         }
         self.doc.label_last("Text");
@@ -2857,6 +3041,10 @@ impl DrawApp {
         }
         self.doc.commit_float();
         if w > self.doc.w || h > self.doc.h {
+            if let Err(e) = self.fits(w.max(self.doc.w), h.max(self.doc.h)) {
+                self.dialog = Some(Dialog::new("info", "Can't paste").note(&format!("The picture would have to grow to hold it. {e}")).button("ok", "Close"));
+                return;
+            }
             // the picture grows to hold what is pasted, as Paint does
             self.doc.canvas_size(w.max(self.doc.w), h.max(self.doc.h), 0.0, 0.0);
         }
@@ -2867,6 +3055,8 @@ impl DrawApp {
     }
 
     fn open_menu(&mut self, id: &str, rect: Rect) {
+        // a split button's arrow asks for "<command>.menu" (folio-kit's convention)
+        let id = id.strip_suffix(".menu").unwrap_or(id);
         let menu = match id {
             "rotate" => Menu::new(
                 "rotate",
@@ -2956,8 +3146,15 @@ impl DrawApp {
     }
 
     /// Treat the picture as saved, so a test can open another one without the prompt.
+    /// What the status line says about the selection (the window tests).
+    pub fn selection_text(&self) -> String {
+        let sel = self.doc.float.as_ref().map(|f| (f.w, f.h)).or_else(|| self.doc.sel_bounds().map(|(x0, y0, x1, y1)| (x1 - x0, y1 - y0)));
+        sel.map(|(w, h)| format!("Selection {w} × {h} px")).unwrap_or_default()
+    }
+
     pub fn saved_for_test(&mut self) {
         self.saved_changes = self.doc.changes;
+        self.then = None;
     }
 
     pub fn menu_pick_for_test(&mut self, menu: &str, id: &str) {
@@ -3070,6 +3267,19 @@ impl DrawApp {
         match (d.id.as_str(), button) {
             ("adj.bc" | "adj.hue" | "adj.blur" | "adj.sharpen", "ok") => {
                 use folio_draw_engine::adjust;
+                // every box holds a number in its range, or the box stays up (D10-21)
+                let ranges: &[(&str, f32, f32)] = match d.id.as_str() {
+                    "adj.bc" => &[("a", -100.0, 100.0), ("b", -100.0, 100.0)],
+                    "adj.hue" => &[("a", -180.0, 180.0), ("b", -100.0, 100.0), ("c", -100.0, 100.0)],
+                    "adj.blur" => &[("a", 1.0, 50.0)],
+                    _ => &[("a", 1.0, 500.0)],
+                };
+                for (id, lo, hi) in ranges {
+                    let ok = d.value(id).trim().replace(',', ".").parse::<f32>().map(|v| v >= *lo && v <= *hi).unwrap_or(false);
+                    if !ok {
+                        return self.redo_dialog(d, &format!("Each value is a number from {lo} to {hi}, as its label says."));
+                    }
+                }
                 let num = |id: &str, lo: f32, hi: f32| d.value(id).trim().replace(',', ".").parse::<f32>().unwrap_or(0.0).clamp(lo, hi);
                 let (kind, a, b, c, label) = match d.id.as_str() {
                     "adj.bc" => (adjust::BRIGHT_CONTRAST, num("a", -100.0, 100.0), num("b", -100.0, 100.0), 0.0, "Brightness and contrast"),
@@ -3091,7 +3301,15 @@ impl DrawApp {
                 self.doc.sample_all = d.checked("all");
             }
             ("rotate.angle", "ok") => {
-                let deg = d.value("deg").trim().replace(',', ".").parse::<f32>().unwrap_or(0.0);
+                let Ok(deg) = d.value("deg").trim().replace(',', ".").parse::<f32>() else {
+                    return self.redo_dialog(d, "Type the angle as a number of degrees, such as 15 or -30.");
+                };
+                if self.doc.float.is_none() && deg.abs() > 0.001 {
+                    let (nw, nh) = folio_draw_engine::doc::rotated_size(self.doc.w, self.doc.h, deg.rem_euclid(360.0));
+                    if let Err(e) = self.fits(nw, nh) {
+                        return self.redo_dialog(d, &e);
+                    }
+                }
                 if deg.abs() > 0.001 {
                     let bg = if d.checked("fill") { Some(self.c2) } else { None };
                     if self.doc.float.is_some() {
@@ -3104,9 +3322,15 @@ impl DrawApp {
                 }
             }
             ("skew", "ok") => {
-                let n = |id: &str| d.value(id).trim().replace(',', ".").parse::<f32>().unwrap_or(0.0).clamp(-89.0, 89.0);
-                let (ax, ay) = (n("x"), n("y"));
+                let n = |id: &str| d.value(id).trim().replace(',', ".").parse::<f32>().ok().filter(|v| (-89.0..=89.0).contains(v));
+                let (Some(ax), Some(ay)) = (n("x"), n("y")) else {
+                    return self.redo_dialog(d, "Each angle is a number from -89 to 89 degrees.");
+                };
                 if ax != 0.0 || ay != 0.0 {
+                    let (nw, nh) = folio_draw_engine::doc::skewed_size(self.doc.w, self.doc.h, ax, ay);
+                    if let Err(e) = self.fits(nw, nh) {
+                        return self.redo_dialog(d, &e);
+                    }
                     self.doc.commit_float();
                     self.doc.image_skew(ax, ay);
                     self.doc.label_last("Skew");
@@ -3130,11 +3354,17 @@ impl DrawApp {
                 self.capture = Some(CaptureJob { rx, what: if scanner { "scanner" } else { "camera" }, name: dev.name.clone() });
             }
             ("canvas-size", "ok") => {
-                let w: usize = d.value("w").trim().parse().unwrap_or(0);
-                let h: usize = d.value("h").trim().parse().unwrap_or(0);
+                let (Ok(w), Ok(h)) = (d.value("w").trim().parse::<usize>(), d.value("h").trim().parse::<usize>()) else {
+                    return self.redo_dialog(d, "Type the width and height as whole numbers of pixels.");
+                };
+                if let Err(e) = self.fits(w, h) {
+                    return self.redo_dialog(d, &e);
+                }
                 let a = d.choice_index("anchor");
                 let (ax, ay) = ((a % 3) as f32 / 2.0, (a / 3) as f32 / 2.0);
-                if (1..=32768).contains(&w) && (1..=32768).contains(&h) {
+                if w == self.doc.w && h == self.doc.h {
+                    // nothing to change
+                } else {
                     self.doc.commit_float();
                     // the old pixel that becomes (0, 0), for reframing an embroidery hoop (D3-05)
                     let d0 = (-((w as f32 - self.doc.w as f32) * ax).round(), -((h as f32 - self.doc.h as f32) * ay).round());
@@ -3145,8 +3375,6 @@ impl DrawApp {
                     self.doc.group_since(mark, "Canvas size");
                     self.doc.label_last("Canvas size");
                     self.fit();
-                } else {
-                    self.flash("Width and height go from 1 to 32768 pixels.");
                 }
             }
             (id, "ok") if id.starts_with("color:") => {
@@ -3202,8 +3430,11 @@ impl DrawApp {
                 self.flash(&crate::page::describe(&self.page, self.doc.w, self.doc.h));
             }
             ("print", "setup") => self.command("page-setup", host),
+            ("print", "ok") if d.value("printer") == SAVE_AS_PDF => self.open_back(BackPage::SavePdf),
             ("print", "ok") => {
-                let copies = d.value("copies").trim().parse::<u32>().unwrap_or(1).clamp(1, 99);
+                let Some(copies) = d.value("copies").trim().parse::<u32>().ok().filter(|c| (1..=99).contains(c)) else {
+                    return self.redo_dialog(d, "Copies is a number from 1 to 99.");
+                };
                 let printer = self.printers.get(d.choice_index("printer")).cloned();
                 self.doc.commit_float();
                 let px = self.doc.flatten_rgba();
@@ -3408,20 +3639,50 @@ impl DrawApp {
                 }
             }
             ("resize", "ok") => {
-                let w: usize = d.value("w").trim().parse().unwrap_or(0);
-                let mut h: usize = d.value("h").trim().parse().unwrap_or(0);
+                let (Ok(w), Ok(mut h)) = (d.value("w").trim().parse::<usize>(), d.value("h").trim().parse::<usize>()) else {
+                    return self.redo_dialog(d, "Type the width and height as whole numbers of pixels.");
+                };
                 if d.checked("keep") && w > 0 && w != self.doc.w {
                     h = ((w as f32 * self.doc.h as f32 / self.doc.w as f32).round() as usize).max(1);
                 }
-                if (1..=32768).contains(&w) && (1..=32768).contains(&h) {
+                if let Err(e) = self.fits(w, h) {
+                    return self.redo_dialog(d, &e);
+                }
+                if (w, h) != (self.doc.w, self.doc.h) {
                     self.doc.commit_float();
                     self.doc.image_resize(w, h, true);
                     self.doc.label_last("Resize");
                     self.fit();
-                } else {
-                    self.flash("Width and height go from 1 to 32768 pixels.");
                 }
             }
+            ("replace", "replace") => {
+                if let (Some(p), Some(b)) = (self.replace_target.take(), self.back.take()) {
+                    self.chosen_file(b, p);
+                }
+            }
+            ("replace", _) => self.replace_target = None,
+            ("recover", "open") => {
+                if let Some(l) = self.left.take() {
+                    match std::fs::read(&l.copy).map_err(|e| e.to_string()).and_then(|b| files::load(&b)) {
+                        Ok(d) => {
+                            self.replace(d, None);
+                            // unsaved until it is saved again
+                            self.saved_changes = self.doc.changes.wrapping_add(1);
+                            let n = Path::new(&l.from).file_name().map(|n| n.to_string_lossy().to_string());
+                            self.recovered_name = Some(n.unwrap_or_else(|| "Untitled".into()));
+                            crate::recovery::discard(&l);
+                            self.flash("This is the recovered copy. Save it to keep it.");
+                        }
+                        Err(e) => self.dialog = Some(Dialog::new("info", "Can't open the copy").note(&e).button("ok", "Close")),
+                    }
+                }
+            }
+            ("recover", "discard") => {
+                if let Some(l) = self.left.take() {
+                    crate::recovery::discard(&l);
+                }
+            }
+            ("recover", _) => self.left = None,
             ("unsaved", "save") => {
                 if self.save() {
                     self.after = self.then.take();
@@ -3448,7 +3709,12 @@ impl DrawApp {
     }
 
     pub fn flash(&mut self, msg: &str) {
-        self.flash = Some((msg.to_string(), self.now + Duration::from_secs(3)));
+        self.flash_long(msg, 3);
+    }
+
+    /// A status message kept up for `secs` seconds.
+    pub fn flash_long(&mut self, msg: &str, secs: u64) {
+        self.flash = Some((msg.to_string(), self.now + Duration::from_secs(secs)));
     }
 
     // ---------------- files ----------------
@@ -3470,6 +3736,33 @@ impl DrawApp {
         Ok(out)
     }
 
+    /// A file for the desktop background that stays put (D10-17): the saved PNG when that is
+    /// what is shown, otherwise a copy in Draw's own folder (the newest few are kept).
+    pub fn file_for_background(&mut self) -> Result<PathBuf, String> {
+        self.doc.commit_float();
+        if let Some(p) = self.path.clone() {
+            if p.extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false) && !self.dirty() {
+                return Ok(p);
+            }
+        }
+        let dir = folio_kit::platform::config_dir("folio-draw").join("backgrounds");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Can't make {}: {}", dir.display(), folio_kit::platform::plain_io_error(&e)))?;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let stem = self.doc_name().rsplit_once('.').map(|s| s.0.to_string()).unwrap_or_else(|| self.doc_name()).replace(['/', '\\', ' '], "-");
+        let out = dir.join(format!("{stem}-{secs}.png"));
+        let bytes = files::save(&mut self.doc, Format::Png, [255, 255, 255]);
+        folio_kit::platform::atomic_write(&out, &bytes)?;
+        // keep the five newest
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+            v.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, p) in v.into_iter().skip(5) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn save(&mut self) -> bool {
         let Some(p) = self.path.clone() else {
             self.open_back(BackPage::SaveAs);
@@ -3479,17 +3772,39 @@ impl DrawApp {
     }
 
     pub fn save_to(&mut self, p: &Path) -> bool {
-        let fmt = Format::from_name(&p.to_string_lossy());
-        if !fmt.keeps_layers() && self.doc.layers.len() > 1 {
-            // a flat format: the file gets the picture as you see it; the document keeps its layers
-        }
+        self.commit_pending();
+        let fmt = match Format::for_saving(&p.to_string_lossy(), &self.doc) {
+            Ok(f) => f,
+            Err(e) => {
+                self.dialog = Some(Dialog::new("info", "Can't save").note(&e).button("ok", "Close"));
+                return false;
+            }
+        };
+        // what the file can't hold, said once it is written (D10-13)
+        let layered = self.doc.layers.len() > 1;
+        let texts = self.doc.layers.iter().any(|l| !l.text.is_empty());
+        let note = if fmt == Format::Ico && self.doc.w != self.doc.h {
+            " Icons are square, so the picture sits in the middle of a see-through square."
+        } else if !fmt.keeps_layers() && layered {
+            " The layers are joined into one picture in this file; they stay separate while it is open here."
+        } else if fmt == Format::Psd && texts {
+            " Text layers are saved as pixels in this file; OpenRaster (.ora) keeps them editable."
+        } else {
+            ""
+        };
         let bytes = files::save(&mut self.doc, fmt, [255, 255, 255]);
         match folio_kit::platform::atomic_write(p, &bytes) {
             Ok(()) => {
                 self.path = Some(p.to_path_buf());
                 self.settings.add_recent(p);
                 self.saved_changes = self.doc.changes;
-                self.flash(&format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+                crate::recovery::clear();
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let what = match fmt {
+                    Format::GifAnimation | Format::WebpAnimation => format!("Saved {name} as an animation of {} frames.", self.doc.layers.len()),
+                    _ => format!("Saved {name}."),
+                };
+                self.flash_long(&format!("{what}{note}"), if note.is_empty() { 3 } else { 7 });
                 true
             }
             Err(e) => {
@@ -3541,7 +3856,7 @@ impl DrawApp {
     }
 
     pub fn load(path: &Path) -> Result<Doc, String> {
-        let b = std::fs::read(path).map_err(|e| format!("Can't open {}: {e}", path.display()))?;
+        let b = std::fs::read(path).map_err(|e| format!("Can't open {}: {}.", path.display(), folio_kit::platform::plain_io_error(&e)))?;
         files::load(&b)
     }
 
@@ -3564,6 +3879,7 @@ impl DrawApp {
         let Some(a) = self.after.take() else { return };
         match a {
             After::Close => {
+                crate::recovery::clear();
                 self.remember();
                 host.close();
                 self.exit = true;
@@ -3582,9 +3898,64 @@ impl DrawApp {
                     self.back = None;
                     self.layout();
                     self.fit();
+                    self.show_notes();
                 }
                 Err(e) => self.dialog = Some(Dialog::new("info", "Can't open the file").note(&e).button("ok", "Close")),
             },
+        }
+    }
+
+    /// The scanners and cameras the search found: ask which, or say why there are none.
+    fn devices_found(&mut self, devs: Vec<folio_kit::platform::capture::Device>) {
+        use folio_kit::platform::capture;
+        self.flash = None;
+        if devs.is_empty() {
+            let msg = if !capture::have_scanner_support() && !capture::have_camera_support() {
+                        format!("{} {}", capture::scanner_missing(), capture::camera_missing())
+                    } else if !capture::have_scanner_support() {
+                        capture::scanner_missing()
+                    } else if !capture::have_camera_support() {
+                        capture::camera_missing()
+                    } else {
+                        capture::nothing_found()
+                    };
+                    self.dialog = Some(Dialog::new("info", "From a scanner or camera").note(&msg).button("ok", "Close"));
+                    return;
+                }
+                let names: Vec<String> = devs.iter().map(|d| format!("{} ({})", d.name, if d.kind == capture::Kind::Scanner { "scanner" } else { "camera" })).collect();
+                self.devices = devs;
+                self.dialog = Some(
+                    Dialog::new("from-device", "From a scanner or camera")
+                        .choice("device", "Device", &names.iter().map(|s| s.as_str()).collect::<Vec<_>>(), 0)
+                        .choice("dpi", "Scan at", &["150 dpi", "300 dpi", "600 dpi"], 1)
+                        .check("colour", "In colour (off scans in grey)", true)
+                        .note("A camera is read straight away; a scanner takes as long as the page does. The window keeps working while it comes in.")
+                        .button("ok", "Get the Picture")
+                        .button("cancel", "Cancel"),
+                );
+    }
+
+    /// Has the search for scanners and cameras finished? (every tick while it runs)
+    pub fn poll_devices(&mut self) {
+        let Some(rx) = self.device_search.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(devs) => {
+                self.device_search = None;
+                self.devices_found(devs);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(_) => {
+                self.device_search = None;
+                self.devices_found(vec![]);
+            }
+        }
+    }
+
+    /// Wait for the search for scanners and cameras (the window tests).
+    pub fn wait_for_devices(&mut self) {
+        if let Some(rx) = self.device_search.take() {
+            let devs = rx.recv().unwrap_or_default();
+            self.devices_found(devs);
         }
     }
 
@@ -3611,6 +3982,7 @@ impl DrawApp {
     }
 
     fn replace(&mut self, d: Doc, path: Option<PathBuf>) {
+        self.recovered_name = None;
         self.doc = d;
         self.doc.mark_all();
         self.saved_changes = self.doc.changes;
@@ -3623,16 +3995,22 @@ impl DrawApp {
     pub fn open_back(&mut self, page: BackPage) {
         let dir = self.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_else(folio_kit::platform::home_dir);
         let files = match page {
-            BackPage::Open | BackPage::PasteFrom | BackPage::PlacePicture => FilePane::new(&dir, &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "ico", "ora", "psd"], false, ""),
+            BackPage::Open | BackPage::PasteFrom | BackPage::PlacePicture => FilePane::new(&dir, &["png", "jpg", "jpeg", "jpe", "jfif", "bmp", "dib", "gif", "webp", "tif", "tiff", "ico", "ora", "psd"], false, ""),
             BackPage::ImportStitches => FilePane::new(&dir, &["pes", "dst", "jef", "exp", "vp3", "xxx", "pec"], false, ""),
             BackPage::ExportStitches => {
                 let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Design".into());
                 let e = self.export_ext.clone();
                 FilePane::new(&dir, &[e.as_str()], true, &format!("{stem}.{e}"))
             }
+            BackPage::SavePdf => {
+                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
+                FilePane::new(&dir, &["pdf"], true, &format!("{stem}.pdf"))
+            }
             BackPage::SaveAs => {
                 let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
-                FilePane::new(&dir, &["png", "jpg", "bmp", "gif", "webp", "tiff", "ico", "ora", "psd"], true, &format!("{stem}.png"))
+                let mut f = FilePane::new(&dir, files::SAVE_EXTS, true, &format!("{stem}.png"));
+                f.refuse_other_ext = true;
+                f
             }
         };
         self.back = Some(Back { page, files, hits: vec![] });
@@ -3642,8 +4020,10 @@ impl DrawApp {
     fn back_event(&mut self, ev: &Event, host: &mut dyn Host, r: &mut Res) {
         let Some(mut b) = self.back.take() else { return };
         if let Event::Key { key: Key::Escape, down: true, .. } = ev {
-            self.layout();
-            return;
+            if !b.files.editing_path() {
+                self.layout();
+                return;
+            }
         }
         if let Event::MouseDown { x, y, .. } = ev {
             if let Some((id, _)) = b.hits.iter().find(|(_, r)| r.contains(*x, *y)).cloned() {
@@ -3693,6 +4073,28 @@ impl DrawApp {
             }
         }
         if let FileAction::Chosen(p) = b.files.event(ev, host, &mut r.text, self.s) {
+            // writing over another file asks first (D10-03)
+            if matches!(b.page, BackPage::SaveAs | BackPage::ExportStitches | BackPage::SavePdf) && p.exists() && self.path.as_deref() != Some(p.as_path()) {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                self.dialog = Some(
+                    Dialog::new("replace", "Replace the file?")
+                        .note(&format!("\"{name}\" is already there. Replacing it loses what it holds now."))
+                        .button("replace", "Replace")
+                        .button("cancel", "Cancel"),
+                );
+                self.replace_target = Some(p);
+                self.back = Some(b);
+                return;
+            }
+            self.chosen_file(b, p);
+            return;
+        }
+        self.back = Some(b);
+    }
+
+    /// A file picked on the File page (Open, Save As, Place, Import, Export...).
+    fn chosen_file(&mut self, mut b: Back, p: PathBuf) {
+        {
             match b.page {
                 BackPage::Open => {
                     self.layout();
@@ -3729,6 +4131,18 @@ impl DrawApp {
                         Ok((w, h, px)) => {
                             self.layout();
                             self.paste_rgba(w, h, px);
+                            return;
+                        }
+                        Err(e) => b.files.error = e,
+                    }
+                }
+                BackPage::SavePdf => {
+                    self.doc.commit_float();
+                    let px = self.doc.flatten_rgba();
+                    match crate::page::pdf_bytes(&px, self.doc.w, self.doc.h, &self.page).and_then(|b| folio_kit::platform::atomic_write(&p, &b)) {
+                        Ok(()) => {
+                            self.layout();
+                            self.flash(&format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
                             return;
                         }
                         Err(e) => b.files.error = e,
@@ -3792,7 +4206,7 @@ impl DrawApp {
                 if hy + 20.0 * s > hr.bottom() {
                     break;
                 }
-                let name = if label.is_empty() { "(a change)" } else { label };
+                let name = if label.is_empty() { "Change" } else { label };
                 let c = if on { theme.text } else { theme.muted };
                 cx.label(name, Rect::new(hr.x + 16.0 * s, hy, hr.w - 24.0 * s, 20.0 * s), 12.5, c, false, Align::Left);
                 hy += 20.0 * s;
@@ -3979,22 +4393,43 @@ impl DrawApp {
         if let Some(v) = &self.view {
             let q = if self.zoom >= 1.0 { sk::FilterQuality::Nearest } else { sk::FilterQuality::Bilinear };
             let paint = sk::PixmapPaint { quality: q, ..Default::default() };
-            cv.draw_pixmap(0, 0, v.as_ref(), &paint, sk::Transform::from_row(self.zoom, 0.0, 0.0, self.zoom, ox, oy), None);
+            // under 50 %, a copy shrunk by averaging, so thin lines stay lines (D10-26)
+            let mut k = 0u32;
+            if self.zoom < 0.5 {
+                while k < 8 && self.zoom * (1u32 << (k + 1)) as f32 <= 1.0 {
+                    k += 1;
+                }
+            }
+            if k > 0 && self.drag.is_none() {
+                if self.mip.as_ref().map(|m| m.0 != k || m.1 != self.view_gen).unwrap_or(true) {
+                    self.mip = shrink(v, k).map(|p| (k, self.view_gen, p));
+                }
+            }
+            match &self.mip {
+                Some((mk, mg, m)) if k > 0 && *mk == k && (*mg == self.view_gen || self.drag.is_some()) => {
+                    let sx = self.zoom * v.width() as f32 / m.width() as f32;
+                    let sy = self.zoom * v.height() as f32 / m.height() as f32;
+                    cv.draw_pixmap(0, 0, m.as_ref(), &paint, sk::Transform::from_row(sx, 0.0, 0.0, sy, ox, oy), None);
+                }
+                _ => cv.draw_pixmap(0, 0, v.as_ref(), &paint, sk::Transform::from_row(self.zoom, 0.0, 0.0, self.zoom, ox, oy), None),
+            }
         }
-        if self.gridlines && self.zoom >= 2.0 {
-            // a line round every pixel once they are big enough to see
-            let c = Color::rgba(128, 128, 128, 90);
-            let mut x = (self.scroll.0.max(0.0)).floor();
+        if self.gridlines {
+            // at every zoom (D10-23): round each pixel once they are big enough to see, else every
+            // 2, 5, 10, 20, 50... pixels, whichever keeps the lines at least 16 screen pixels apart
+            let step = grid_step(self.zoom);
+            let c = if step == 1.0 { Color::rgba(128, 128, 128, 60) } else { Color::rgba(110, 110, 110, 80) };
+            let mut x = (self.scroll.0.max(0.0) / step).floor() * step;
             while x <= self.doc.w as f32 && (x - self.scroll.0) * self.zoom < cw as f32 {
                 let sx = ((x - self.scroll.0) * self.zoom).round() + 0.5;
                 gfx::vline(&mut cv, sx, img.y.max(0.0), img.bottom().min(ch as f32), c);
-                x += 1.0;
+                x += step;
             }
-            let mut y = (self.scroll.1.max(0.0)).floor();
+            let mut y = (self.scroll.1.max(0.0) / step).floor() * step;
             while y <= self.doc.h as f32 && (y - self.scroll.1) * self.zoom < ch as f32 {
                 let sy = ((y - self.scroll.1) * self.zoom).round() + 0.5;
                 gfx::hline(&mut cv, img.x.max(0.0), img.right().min(cw as f32), sy, c);
-                y += 1.0;
+                y += step;
             }
         }
         gfx::stroke_round(&mut cv, Rect::new(img.x - 1.0, img.y - 1.0, img.w + 2.0, img.h + 2.0), 0.0, self.theme.border, 1.0);
@@ -4071,9 +4506,9 @@ impl DrawApp {
         } else if let Some(f) = &self.doc.float {
             let p = to((f.x as f32, f.y as f32));
             ants(&mut cv, Rect::new(p.0, p.1, f.w as f32 * self.zoom, f.h as f32 * self.zoom));
-        } else if let Some((x, y, w, h)) = self.doc.sel_bounds() {
-            let p = to((x as f32, y as f32));
-            ants(&mut cv, Rect::new(p.0, p.1, w as f32 * self.zoom, h as f32 * self.zoom));
+        } else if let Some((x0, y0, x1, y1)) = self.doc.sel_bounds() {
+            let p = to((x0 as f32, y0 as f32));
+            ants(&mut cv, Rect::new(p.0, p.1, (x1 - x0) as f32 * self.zoom, (y1 - y0) as f32 * self.zoom));
         }
         if let (Some((li, id)), Some(st)) = (self.emb_sel, crate::emb::settings(&self.doc)) {
             if let Some(o) = crate::emb::layer_spec(&self.doc, li).and_then(|sp| sp["objects"].as_array().and_then(|a| a.iter().find(|o| o["id"].as_i64() == Some(id)).cloned())) {
@@ -4186,6 +4621,34 @@ impl DrawApp {
                 }
             }
         }
+        // scroll bars when the picture is bigger than its space (D10-15)
+        let t = self.s * 10.0;
+        let (vw, vh) = (c.w / self.zoom, c.h / self.zoom);
+        let (dw, dh) = (self.doc.w as f32, self.doc.h as f32);
+        let need_h = iw > c.w + 0.5;
+        let need_v = ih > c.h + 0.5;
+        let thumb_c = if self.theme.dark { Color::rgba(200, 200, 200, 150) } else { Color::rgba(90, 90, 90, 140) };
+        let track_c = if self.theme.dark { Color::rgba(255, 255, 255, 25) } else { Color::rgba(0, 0, 0, 20) };
+        self.hbar = None;
+        self.vbar = None;
+        if need_h {
+            let track = Rect::new(0.0, c.h - t, c.w - if need_v { t } else { 0.0 }, t);
+            let tw = (track.w * vw / dw).max(24.0 * self.s).min(track.w);
+            let tx = track.x + (track.w - tw) * (self.scroll.0 / (dw - vw).max(1.0)).clamp(0.0, 1.0);
+            let thumb = Rect::new(tx, track.y + 2.0 * self.s, tw, t - 4.0 * self.s);
+            gfx::fill_rect(&mut cv, track, track_c);
+            gfx::fill_round(&mut cv, thumb, thumb.h / 2.0, thumb_c);
+            self.hbar = Some((Rect::new(track.x + c.x, track.y + c.y, track.w, track.h), Rect::new(thumb.x + c.x, track.y + c.y, thumb.w, track.h)));
+        }
+        if need_v {
+            let track = Rect::new(c.w - t, 0.0, t, c.h - if need_h { t } else { 0.0 });
+            let th = (track.h * vh / dh).max(24.0 * self.s).min(track.h);
+            let ty = track.y + (track.h - th) * (self.scroll.1 / (dh - vh).max(1.0)).clamp(0.0, 1.0);
+            let thumb = Rect::new(track.x + 2.0 * self.s, ty, t - 4.0 * self.s, th);
+            gfx::fill_rect(&mut cv, track, track_c);
+            gfx::fill_round(&mut cv, thumb, thumb.w / 2.0, thumb_c);
+            self.vbar = Some((Rect::new(track.x + c.x, track.y + c.y, track.w, track.h), Rect::new(track.x + c.x, thumb.y + c.y, track.w, thumb.h)));
+        }
         gfx::blit_copy(pm, &cv, c.x as i32, c.y as i32);
     }
 
@@ -4244,7 +4707,7 @@ impl DrawApp {
         let inside = self.canvas.contains(self.mouse.0, self.mouse.1) && p.0 >= 0.0 && p.1 >= 0.0 && p.0 < self.doc.w as f32 && p.1 < self.doc.h as f32;
         let pos = if inside { format!("{}, {} px", p.0 as i64, p.1 as i64) } else { String::new() };
         let size = format!("{} × {} px", self.doc.w, self.doc.h);
-        let sel = self.doc.float.as_ref().map(|f| (f.w, f.h)).or_else(|| self.doc.sel_bounds().map(|(_, _, w, h)| (w, h)));
+        let sel = self.doc.float.as_ref().map(|f| (f.w, f.h)).or_else(|| self.doc.sel_bounds().map(|(x0, y0, x1, y1)| (x1 - x0, y1 - y0)));
         let selt = sel.map(|(w, h)| format!("Selection {w} × {h} px")).unwrap_or_default();
         let layers = if self.doc.layers.len() > 1 { format!("{} layers", self.doc.layers.len()) } else { String::new() };
         let zoom = format!("{}%", (self.zoom * 100.0).round());
@@ -4286,6 +4749,7 @@ impl DrawApp {
             BackPage::Open => "Open",
             BackPage::PasteFrom => "Paste from",
             BackPage::SaveAs => "Save As",
+            BackPage::SavePdf => "Save as PDF",
         };
         cx.label(heading, Rect::new(main.x + 32.0 * s, top + 16.0 * s, 400.0 * s, 40.0 * s), 26.0, theme.text, false, Align::Left);
         let mut fx = main.x + 32.0 * s;
@@ -4415,6 +4879,82 @@ impl CommandState for St {
     }
 }
 
+/// Picture pixels between gridlines at a zoom: 1 once a pixel is 8 screen pixels wide, otherwise
+/// the first of 2, 5, 10, 20, 50... that keeps lines 16 screen pixels apart.
+pub fn grid_step(zoom: f32) -> f32 {
+    if zoom >= 8.0 {
+        return 1.0;
+    }
+    let mut s = 1.0f32;
+    let mut i = 0;
+    while s * zoom < 16.0 && s < 100_000.0 {
+        s *= [2.0, 2.5, 2.0][i % 3];
+        i += 1;
+    }
+    s
+}
+
+/// The Print box's choice that writes a PDF file instead.
+const SAVE_AS_PDF: &str = "Save as PDF";
+
+/// A picture halved `k` times by averaging each 2 × 2 block (premultiplied pixels stay so).
+fn shrink(src: &sk::Pixmap, k: u32) -> Option<sk::Pixmap> {
+    let (mut w, mut h) = (src.width() as usize, src.height() as usize);
+    let mut cur: Vec<u8> = src.data().to_vec();
+    for _ in 0..k {
+        if w < 2 && h < 2 {
+            break;
+        }
+        let (nw, nh) = ((w + 1) / 2, (h + 1) / 2);
+        let mut out = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut acc = [0u32; 4];
+                let mut n = 0u32;
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (sx, sy) = (x * 2 + dx, y * 2 + dy);
+                    if sx < w && sy < h {
+                        let o = (sy * w + sx) * 4;
+                        for c in 0..4 {
+                            acc[c] += cur[o + c] as u32;
+                        }
+                        n += 1;
+                    }
+                }
+                let o = (y * nw + x) * 4;
+                for c in 0..4 {
+                    out[o + c] = ((acc[c] + n / 2) / n) as u8;
+                }
+            }
+        }
+        cur = out;
+        w = nw;
+        h = nh;
+    }
+    let mut pm = sk::Pixmap::new(w as u32, h as u32)?;
+    pm.data_mut().copy_from_slice(&cur);
+    Some(pm)
+}
+
+/// What an opener's notes (see `files::add_note`) mean, in words; None when there are none.
+pub fn note_words(note: &str) -> Option<String> {
+    let mut v = vec![];
+    for n in note.split(',').filter(|n| !n.is_empty()) {
+        v.push(match n {
+            "damaged" => "The file is damaged or cut short; what could be read is shown.".to_string(),
+            "frames-truncated" => "The animation has more frames than fit in memory; the first ones are shown.".to_string(),
+            "psd-adjustments" => "Photoshop adjustment layers were left out, so the picture may look different.".to_string(),
+            n if n.starts_with("pages:") => format!("The file has {} pages; each is a layer, the first on top.", &n[6..]),
+            _ => continue,
+        });
+    }
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.join(" "))
+    }
+}
+
 impl folio_kit::platform::App for DrawApp {
     fn event(&mut self, ev: &Event, host: &mut dyn Host) {
         self.now = host.now();
@@ -4431,7 +4971,7 @@ impl folio_kit::platform::App for DrawApp {
         if self.test.is_some() || self.clip.is_some() {
             return Some(Duration::from_millis(60));
         }
-        if self.capture.is_some() {
+        if self.capture.is_some() || self.device_search.is_some() {
             return Some(Duration::from_millis(120));
         }
         if let Some(due) = self.stitch_due {
@@ -4442,6 +4982,10 @@ impl folio_kit::platform::App for DrawApp {
         }
         if self.flash.is_some() {
             return Some(Duration::from_millis(500));
+        }
+        if let Some(due) = self.recovery_due {
+            let t = due.saturating_sub(self.now).max(Duration::from_millis(200));
+            return Some(self.ribbon.next_tick().map(|r| r.min(t)).unwrap_or(t));
         }
         self.ribbon.next_tick()
     }

@@ -6,20 +6,109 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Write a file so that a failure never damages the old one: write beside it, flush to disk,
-/// then rename over it.
+/// then rename over it. A link is followed, so the file it points to is the one replaced; the
+/// old file's permissions are kept; a file with other hard links is rewritten in place (after
+/// the new bytes are safely on disk beside it) so every name still shows the same file.
+/// Anything that isn't a plain file (a device, a folder) is refused.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.saving"));
+    let shown = path.display().to_string();
+    let fail = |e: std::io::Error| format!("Can't save {shown}: {}", plain_io_error(&e));
+    // follow a link to the file it names (a link to a file that isn't there yet: write there)
+    let mut target = path.to_path_buf();
+    for _ in 0..16 {
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let to = std::fs::read_link(&target).map_err(fail)?;
+                target = if to.is_absolute() { to } else { target.parent().map(|p| p.join(&to)).unwrap_or(to) };
+            }
+            _ => break,
+        }
+    }
+    let old = std::fs::metadata(&target).ok();
+    if let Some(m) = &old {
+        if !m.is_file() {
+            return Err(format!("Can't save {shown}: it isn't a plain file."));
+        }
+    }
+    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = target.with_file_name(format!(".{name}.saving"));
     let res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        drop(f);
+        if let Some(m) = &old {
+            let _ = std::fs::set_permissions(&tmp, m.permissions());
+            if hard_links(m) > 1 {
+                // in place, so the other names keep showing this file
+                let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&target)?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(());
+            }
+        }
+        std::fs::rename(&tmp, &target)
     })();
     res.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("Can't save {}: {e}", path.display())
+        fail(e)
     })
+}
+
+#[cfg(unix)]
+fn hard_links(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.nlink()
+}
+#[cfg(not(unix))]
+fn hard_links(_m: &std::fs::Metadata) -> u64 {
+    1
+}
+
+/// A file error in plain words, without the system's error number.
+pub fn plain_io_error(e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::NotFound => "the folder or file isn't there".into(),
+        K::PermissionDenied => "you don't have permission to write there".into(),
+        K::AlreadyExists => "something with that name is already there".into(),
+        K::StorageFull => "the disk is full".into(),
+        K::ReadOnlyFilesystem => "that disk can only be read".into(),
+        K::IsADirectory => "that's a folder".into(),
+        K::NotADirectory => "part of the path is a file, not a folder".into(),
+        K::InvalidFilename => "the name has characters the disk won't take".into(),
+        _ => {
+            // the system's own words, without "(os error N)"
+            let s = e.to_string();
+            match s.find(" (os error") {
+                Some(i) => s[..i].to_string(),
+                None => s,
+            }
+        }
+    }
+}
+
+/// Memory the program could still take, in bytes, when the system says: what the system has
+/// available, or what is left under this program's memory limit if that is smaller.
+pub fn memory_free() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let mut free = line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024;
+    // a control group's limit (a container, a desktop's per-app slice)
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(|p| p.to_string())));
+    if let Some(p) = cg {
+        let dir = PathBuf::from("/sys/fs/cgroup").join(p.trim_start_matches('/'));
+        let max = std::fs::read_to_string(dir.join("memory.max")).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let cur = std::fs::read_to_string(dir.join("memory.current")).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let (Some(max), Some(cur)) = (max, cur) {
+            free = free.min(max.saturating_sub(cur));
+        }
+    }
+    Some(free)
 }
 
 /// Folders holding the fonts that ship with Folio (X3-16): `fonts` beside the executable,
@@ -107,6 +196,20 @@ pub fn random_u64() -> u64 {
         return t ^ (std::process::id() as u64).rotate_left(32);
     }
     u64::from_le_bytes(b)
+}
+
+/// This program's process number.
+pub fn process_id() -> u32 {
+    std::process::id()
+}
+
+/// Whether a process with this number is running (on systems that can say; false otherwise).
+pub fn process_alive(pid: u32) -> bool {
+    if cfg!(target_os = "linux") {
+        Path::new(&format!("/proc/{pid}")).exists()
+    } else {
+        false
+    }
 }
 
 /// Memory this process is using, in bytes (resident set), when the system says.
@@ -269,4 +372,55 @@ pub fn open_address(url: &str) -> Result<(), String> {
         Command::new("xdg-open").arg(url).spawn()
     };
     r.map(|_| ()).map_err(|_| "No web browser is set up on this computer.".to_string())
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("folio-save-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    // D10-09
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_links_and_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = dir("links");
+        let real = d.join("real.png");
+        std::fs::write(&real, b"old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = d.join("link.png");
+        std::os::unix::fs::symlink("real.png", &link).unwrap();
+        atomic_write(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced");
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        assert_eq!(std::fs::metadata(&real).unwrap().mode() & 0o777, 0o600, "permissions changed");
+        // a hard link keeps showing the same file
+        let hard = d.join("hard.png");
+        std::fs::hard_link(&real, &hard).unwrap();
+        atomic_write(&real, b"newer").unwrap();
+        assert_eq!(std::fs::read(&hard).unwrap(), b"newer");
+        // a link to a file that isn't there yet: written where it points
+        std::os::unix::fs::symlink("later.png", d.join("dangling.png")).unwrap();
+        atomic_write(&d.join("dangling.png"), b"x").unwrap();
+        assert_eq!(std::fs::read(d.join("later.png")).unwrap(), b"x");
+        // a folder isn't a file
+        let e = atomic_write(&d, b"x").unwrap_err();
+        assert!(e.contains("isn't a plain file"), "{e}");
+        // nothing left behind
+        assert!(!std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".saving")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn errors_are_plain() {
+        let e = atomic_write(Path::new("/no/such/folder/x.png"), b"x").unwrap_err();
+        assert!(!e.contains("os error"), "{e}");
+        assert!(e.contains("isn't there"), "{e}");
+    }
 }

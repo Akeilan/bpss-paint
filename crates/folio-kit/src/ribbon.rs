@@ -214,6 +214,19 @@ impl Ribbon {
         None
     }
 
+    /// The rectangle of a split button's arrow, from the last paint (for the window tests).
+    pub fn arrow_rect_of(&self, id: &str) -> Option<Rect> {
+        let tab = &self.tabs[self.active];
+        for (h, r) in &self.hits {
+            if let Hit::Arrow(g, i) = h {
+                if tab.groups[*g].items[*i].id == id {
+                    return Some(*r);
+                }
+            }
+        }
+        None
+    }
+
     /// When the app should send a tick so a ScreenTip can appear.
     pub fn next_tick(&self) -> Option<Duration> {
         match self.hover {

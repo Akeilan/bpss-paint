@@ -866,13 +866,18 @@ fn bit_size(v: i32) -> u32 {
 
 /// Encode straight RGBA (alpha must already be flattened) as a baseline JPEG.
 pub fn encode(w: usize, h: usize, rgba: &[u8], quality: u32) -> Vec<u8> {
+    encode_meta(w, h, rgba, quality, &crate::meta::Meta::default())
+}
+
+/// A JPEG carrying the picture's resolution, camera details and colour profile.
+pub fn encode_meta(w: usize, h: usize, rgba: &[u8], quality: u32, meta: &crate::meta::Meta) -> Vec<u8> {
     let sub = quality < 90; // 4:2:0 for smaller files, 4:4:4 keeps coloured text crisp
     let ql = scaled_q(&STD_LUM_Q, quality);
     let qc = scaled_q(&STD_CHR_Q, quality);
     let mut out = Vec::with_capacity(w * h / 2 + 1024);
     out.extend_from_slice(&[0xFF, 0xD8]);
-    // JFIF
-    out.extend_from_slice(&[0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 1, 0, 96, 0, 96, 0, 0]);
+    // JFIF (with the resolution), EXIF, colour profile
+    out.extend_from_slice(&crate::meta::jpeg_segments(meta));
     // DQT
     out.extend_from_slice(&[0xFF, 0xDB, 0, 132, 0]);
     for k in 0..64 {

@@ -1,6 +1,7 @@
 //! TIFF: reads baseline images (either byte order; uncompressed, LZW, PackBits or Deflate;
 //! the horizontal predictor; grey, RGB, palette, CMYK; 1 to 16 bits; strips or tiles; chunky
-//! or planar; associated or unassociated alpha; the Orientation tag), the first page only.
+//! or planar; associated or unassociated alpha; the Orientation tag), CCITT fax (Group 3 and 4)
+//! and JPEG-compressed pages (D10-11), every page of a multi-page file.
 //! Writes 8-bit RGB or RGBA, LZW with the horizontal predictor.
 
 use crate::deflate;
@@ -184,12 +185,56 @@ fn packbits_decode(src: &[u8], want: usize) -> Vec<u8> {
 
 // ------------------------------------------------------------------ decode
 
+/// The first page.
 pub fn decode(d: &[u8]) -> Result<Image, String> {
     if !is_tiff(d) {
         return Err("not a TIFF file".into());
     }
     let r = R { d, be: d[0] == b'M' };
     let ifd = r.u32(4).ok_or("TIFF: truncated")? as usize;
+    page(&r, ifd).map(|p| p.0)
+}
+
+/// Every page (thumbnails left out), and whether any page had damaged data. A page that can't
+/// be read after the first ends the list.
+pub fn decode_pages(d: &[u8]) -> Result<(Vec<Image>, bool), String> {
+    if !is_tiff(d) {
+        return Err("not a TIFF file".into());
+    }
+    let r = R { d, be: d[0] == b'M' };
+    let mut ifd = r.u32(4).ok_or("TIFF: truncated")? as usize;
+    let mut pages = vec![];
+    let mut damaged = false;
+    let mut seen = std::collections::HashSet::new();
+    while ifd != 0 && pages.len() < 1000 && seen.insert(ifd) {
+        let Some(n) = r.u16(ifd) else { break };
+        let next = r.u32(ifd + 2 + n as usize * 12).unwrap_or(0) as usize;
+        let thumb = (0..n as usize).any(|i| r.u16(ifd + 2 + i * 12) == Some(254) && values(&r, ifd + 2 + i * 12).and_then(|v| v.first().copied()).unwrap_or(0) & 1 == 1);
+        if !thumb {
+            match page(&r, ifd) {
+                Ok((img, bad)) => {
+                    damaged |= bad;
+                    pages.push(img);
+                }
+                Err(e) if pages.is_empty() => return Err(e),
+                Err(_) => {
+                    damaged = true;
+                    break;
+                }
+            }
+        }
+        ifd = next;
+    }
+    if pages.is_empty() {
+        return Err("TIFF: no pages".into());
+    }
+    Ok((pages, damaged))
+}
+
+/// One page: its picture, and whether its data was damaged (what was there is kept).
+fn page(r: &R, ifd: usize) -> Result<(Image, bool), String> {
+    let d = r.d;
+    let mut damaged = false;
     let n = r.u16(ifd).ok_or("TIFF: bad directory")? as usize;
     let mut tags: std::collections::HashMap<u16, Vec<u32>> = Default::default();
     for i in 0..n {
@@ -209,8 +254,9 @@ pub fn decode(d: &[u8]) -> Result<Image, String> {
         return Err("TIFF: picture too large".into());
     }
     let spp = one(277, 1) as usize;
-    let bps = one(258, 1) as usize;
     let comp = one(259, 1);
+    // fax pages are one bit deep whatever the file claims
+    let bps = if matches!(comp, 2 | 3 | 4) { 1 } else { one(258, 1) as usize };
     let photo = one(262, if spp >= 3 { 2 } else { 1 });
     let planar = one(284, 1) == 2 && spp > 1;
     let predictor = one(317, 1);
@@ -226,13 +272,17 @@ pub fn decode(d: &[u8]) -> Result<Image, String> {
         return Err("TIFF: unsupported sample count".into());
     }
     match comp {
-        1 | 5 | 8 | 32946 | 32773 => {}
-        6 | 7 => return Err("TIFF: JPEG-compressed TIFF is not supported".into()),
+        1 | 2 | 3 | 4 | 5 | 7 | 8 | 32946 | 32773 => {}
+        6 => return Err("TIFF: this old kind of JPEG-compressed TIFF is not supported".into()),
         _ => return Err(format!("TIFF: compression {comp} is not supported")),
     }
-    if photo == 6 {
+    if photo == 6 && comp != 7 {
         return Err("TIFF: YCbCr TIFF is not supported".into());
     }
+    let t4 = one(292, 0);
+    let jpeg_tables: Vec<u8> = tags.get(&347).map(|v| v.iter().map(|&b| b as u8).collect()).unwrap_or_default();
+    // JPEG pages are decoded a piece at a time, straight to colour
+    let mut direct: Option<Vec<u8>> = if comp == 7 { Some(vec![0u8; w * h * 4]) } else { None };
     // chunks (strips or tiles)
     let tiled = tags.contains_key(&322);
     let (cw, ch) = if tiled {
@@ -272,12 +322,57 @@ pub fn decode(d: &[u8]) -> Result<Image, String> {
                     }
                 }
                 let want = row_bytes * ch;
+                if let Some(out) = direct.as_mut() {
+                    // a JPEG stream: the shared tables, then this piece without its own start
+                    let mut js = vec![0xFF, 0xD8];
+                    if photo != 6 {
+                        // RGB samples: tell the decoder not to convert them (an Adobe marker)
+                        js.extend_from_slice(&[0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, 0]);
+                    }
+                    let t = if jpeg_tables.len() >= 4 { &jpeg_tables[2..jpeg_tables.len() - 2] } else { &[][..] };
+                    js.extend_from_slice(t);
+                    js.extend_from_slice(if src.len() >= 2 && src[0] == 0xFF && src[1] == 0xD8 { &src[2..] } else { &src[..] });
+                    match crate::jpeg::decode(&js) {
+                        Ok(img) => {
+                            for y in 0..img.h.min(ch) {
+                                let iy = cy * ch + y;
+                                if iy >= h {
+                                    break;
+                                }
+                                for x in 0..img.w.min(cw) {
+                                    let ix = cx * cw + x;
+                                    if ix >= w {
+                                        break;
+                                    }
+                                    let (s, o) = ((y * img.w + x) * 4, (iy * w + ix) * 4);
+                                    out[o..o + 4].copy_from_slice(&img.px[s..s + 4]);
+                                }
+                            }
+                        }
+                        Err(_) => damaged = true,
+                    }
+                    continue;
+                }
                 let mut raw = match comp {
                     1 => src,
+                    2 | 3 | 4 => {
+                        let rows = ch.min(h - (cy * ch).min(h));
+                        let (bits, ok) = crate::ccitt::decode(&src, cw, rows, comp, t4);
+                        damaged |= !ok;
+                        bits
+                    }
                     5 => lzw_decode(&src, want),
                     32773 => packbits_decode(&src, want),
                     _ => deflate::zlib_decompress_sized(&src, want).or_else(|_| deflate::inflate_sized(&src, want)).unwrap_or_default(),
                 };
+                if raw.len() < want && comp != 2 && comp != 3 && comp != 4 && comp != 1 {
+                    damaged = true;
+                }
+                if comp == 1 && raw.len() < want && cy * ch + ch <= h {
+                    damaged = true;
+                }
+                // fax rows come out as samples (a white run is 0 bits), read through the page's
+                // photometric like any other one-bit page, as libtiff does
                 raw.resize(want, 0);
                 // undo the horizontal predictor
                 if predictor == 2 {
@@ -327,6 +422,10 @@ pub fn decode(d: &[u8]) -> Result<Image, String> {
                 }
             }
         }
+    }
+    if let Some(px) = direct {
+        let (w, h, px) = orient(w, h, px, one(274, 1));
+        return Ok((Image { w, h, px }, damaged));
     }
     // to RGBA8
     let to8 = |v: u16| -> u8 {
@@ -387,7 +486,7 @@ pub fn decode(d: &[u8]) -> Result<Image, String> {
         px[i * 4..i * 4 + 4].copy_from_slice(&o);
     }
     let (w, h, px) = orient(w, h, px, one(274, 1));
-    Ok(Image { w, h, px })
+    Ok((Image { w, h, px }, damaged))
 }
 
 /// Apply the Orientation tag so the picture shows the right way up.

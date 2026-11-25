@@ -6,7 +6,7 @@ use folio_kit::gfx::{self, sk};
 use folio_kit::platform::{Button, Event, Host, Key, Mods};
 use std::path::PathBuf;
 
-type Step = Box<dyn FnMut(&mut DrawApp, &mut dyn Host, &mut Res) -> Result<(), String>>;
+pub(crate) type Step = Box<dyn FnMut(&mut DrawApp, &mut dyn Host, &mut Res) -> Result<(), String>>;
 
 pub struct UiTest {
     steps: Vec<(String, Step)>,
@@ -34,7 +34,7 @@ printf '\211PNG\r\n\032\n\0\0\0\015IHDR\0\0\0\001\0\0\0\001\010\002\0\0\0\220wS\
 exit 0
 "#;
 
-fn check(c: bool, msg: &str) -> Result<(), String> {
+pub(crate) fn check(c: bool, msg: &str) -> Result<(), String> {
     if c {
         Ok(())
     } else {
@@ -42,22 +42,22 @@ fn check(c: bool, msg: &str) -> Result<(), String> {
     }
 }
 
-fn ev(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, e: Event) {
+pub(crate) fn ev(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, e: Event) {
     app.handle_test(&e, host, r);
 }
 
-fn shot(app: &mut DrawApp, r: &mut Res) -> sk::Pixmap {
+pub(crate) fn shot(app: &mut DrawApp, r: &mut Res) -> sk::Pixmap {
     let mut pm = sk::Pixmap::new(app.w as u32, app.h as u32).unwrap();
     app.paint(&mut pm, r);
     pm
 }
 
 /// Screen point of a picture point.
-fn sp(app: &DrawApp, x: f32, y: f32) -> (f32, f32) {
+pub(crate) fn sp(app: &DrawApp, x: f32, y: f32) -> (f32, f32) {
     app.to_screen((x, y))
 }
 
-fn drag_on(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, a: (f32, f32), b: (f32, f32), button: Button) {
+pub(crate) fn drag_on(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, a: (f32, f32), b: (f32, f32), button: Button) {
     let (a, b) = (sp(app, a.0, a.1), sp(app, b.0, b.1));
     ev(app, host, r, Event::MouseMove { x: a.0, y: a.1 });
     ev(app, host, r, Event::MouseDown { x: a.0, y: a.1, button, clicks: 1 });
@@ -68,14 +68,14 @@ fn drag_on(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, a: (f32, f32), b
     ev(app, host, r, Event::MouseUp { x: b.0, y: b.1, button });
 }
 
-fn click_on(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, x: f32, y: f32, button: Button) {
+pub(crate) fn click_on(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, x: f32, y: f32, button: Button) {
     let p = sp(app, x, y);
     ev(app, host, r, Event::MouseMove { x: p.0, y: p.1 });
     ev(app, host, r, Event::MouseDown { x: p.0, y: p.1, button, clicks: 1 });
     ev(app, host, r, Event::MouseUp { x: p.0, y: p.1, button });
 }
 
-fn ribbon_click(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, tab: &str, id: &str) -> Result<(), String> {
+pub(crate) fn ribbon_click(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, tab: &str, id: &str) -> Result<(), String> {
     app.ribbon.select_tab(tab);
     shot(app, r);
     let rr = app.ribbon.rect_of(id).ok_or(format!("ribbon button {id} not shown"))?;
@@ -85,23 +85,23 @@ fn ribbon_click(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, tab: &str, 
     Ok(())
 }
 
-fn key(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, k: Key, mods: Mods) {
+pub(crate) fn key(app: &mut DrawApp, host: &mut dyn Host, r: &mut Res, k: Key, mods: Mods) {
     ev(app, host, r, Event::Key { key: k.clone(), mods, down: true, repeat: false });
     ev(app, host, r, Event::Key { key: k, mods, down: false, repeat: false });
 }
 
-fn ctrl() -> Mods {
+pub(crate) fn ctrl() -> Mods {
     Mods { ctrl: true, ..Mods::NONE }
 }
 
 /// A pixel of the layer being drawn on, under anything floating above it.
-fn layer_px(app: &DrawApp, x: usize, y: usize) -> [u8; 4] {
+pub(crate) fn layer_px(app: &DrawApp, x: usize, y: usize) -> [u8; 4] {
     let l = &app.doc.layers[app.doc.active];
     let o = (y * app.doc.w + x) * 4;
     [l.px[o], l.px[o + 1], l.px[o + 2], l.px[o + 3]]
 }
 
-fn px(app: &DrawApp, x: usize, y: usize) -> [u8; 4] {
+pub(crate) fn px(app: &DrawApp, x: usize, y: usize) -> [u8; 4] {
     let f = app.doc.flatten_rgba();
     let o = (y * app.doc.w + x) * 4;
     [f[o], f[o + 1], f[o + 2], f[o + 3]]
@@ -255,14 +255,16 @@ impl UiTest {
                 ev(app, h, r, Event::MouseMove { x: q.0, y: q.1 });
             }
             ev(app, h, r, Event::MouseUp { x: a.0, y: a.1, button: Button::Left });
-            let (x, y, w, hh) = app.doc.sel_bounds().ok_or("free-form selected nothing")?;
+            let (x, y, x1, y1) = app.doc.sel_bounds().ok_or("free-form selected nothing")?;
+            let (w, hh) = (x1 - x, y1 - y);
             check((598..=602).contains(&x) && (398..=402).contains(&y) && w >= 95 && hh >= 75, &format!("bounds {x},{y} {w}x{hh}"))?;
             // the wand on the green fill, Shift adds it to the triangle
             app.set_tool(Tool::Wand);
             app.mods = Mods { shift: true, ..Mods::NONE };
             click_on(app, h, r, 400.0, 425.0, Button::Left);
             app.mods = Mods::NONE;
-            let (x2, y2, w2, h2) = app.doc.sel_bounds().ok_or("wand cleared the selection")?;
+            let (x2, y2, x3, y3) = app.doc.sel_bounds().ok_or("wand cleared the selection")?;
+            let (w2, h2) = (x3 - x2, y3 - y2);
             check(x2 < 400 && x2 + w2 >= 700 && y2 < 425 && y2 + h2 >= 480, &format!("added bounds {x2},{y2} {w2}x{h2}"))?;
             app.command("select-none", h);
             check(app.doc.sel_bounds().is_none(), "select none")
@@ -299,8 +301,10 @@ impl UiTest {
             check(dark > 40, &format!("{dark} dark pixels where the text should be"))?;
             check(app.doc.history().0.last().map(|l| *l == "Text").unwrap_or(false), "undo step not named Text")?;
             let n = app.doc.layers.len();
-            let tl = app.doc.active;
+            let tl = n - 1;
             check(!app.doc.layers[tl].text.is_empty(), "the text isn't on its own text layer")?;
+            // the picture underneath stays the one drawn on (D10-06)
+            check(app.doc.active == tl - 1, &format!("active layer {} after the text", app.doc.active))?;
             // click it again with the Text tool: the box opens with the words in it
             click_on(app, h, r, 905.0, 510.0, Button::Left);
             let d = app.dialog.as_ref().ok_or("clicking the text didn't open it")?;
@@ -311,6 +315,7 @@ impl UiTest {
             check(app.doc.layers.len() == n && app.doc.layers[tl].text.contains("Bye"), "typed again on a new layer, or not changed")?;
             key(app, h, r, Key::Char('z'), ctrl());
             check(app.doc.layers[tl].text.contains("Hello"), "undo didn't bring the first text back")?;
+            app.doc.set_active(tl);
             app.command("layer.merge", h);
             check(app.doc.layers.len() == n - 1, "text layer not merged down")
         });
@@ -960,6 +965,7 @@ impl UiTest {
             drag_on(app, h, r, (w * 0.3, hh * 0.3), (w * 0.6, hh * 0.7), Button::Left);
             app.shape_fill = false;
             app.commit_pending();
+            app.c2 = [255, 255, 255, 255];
             let inside = px(app, app.doc.w * 45 / 100, app.doc.h / 2);
             check(inside[2] > 150 && inside[0] < 90, &format!("no subject to select: {inside:?}"))?;
 
@@ -981,7 +987,8 @@ impl UiTest {
             check(app.doc.float.as_ref().map(|f| f.src[3]) == Some(0), "the cut-out's corner isn't see-through")?;
             // the cut-out floats above the picture, so the picture itself is what to look at
             let (mx, my) = (app.doc.w * 45 / 100, app.doc.h / 2);
-            check(layer_px(app, mx, my)[3] == 0,
+            // lifted off a picture with no see-through pixels: colour 2 is left (D10-14)
+            check(layer_px(app, mx, my) == [255, 255, 255, 255],
                   &format!("the subject is still in the picture: {:?} at {mx},{my}", layer_px(app, mx, my)))?;
             check(layer_px(app, 4, 4)[3] == 255, "the background went with it")?;
             check(app.tool == Tool::Select, "it didn't hand over to the selection tool to drag with")?;
@@ -1031,6 +1038,7 @@ impl UiTest {
             services::set_setting("FOLIO_NO_CAPTURE", std::path::Path::new("1"));
             check(!capture::have_scanner_support() && !capture::have_camera_support(), "the test seam didn't take")?;
             app.command("from-device", h);
+            app.wait_for_devices();
             let note = app.dialog.as_ref().map(|d| d.note_text()).unwrap_or_default();
             check(note.contains("sane-utils") && note.contains("ffmpeg"), &format!("it didn't say what to install: {note:?}"))?;
             shot(app, r);
@@ -1042,6 +1050,7 @@ impl UiTest {
             // with the tools but nothing plugged in, it says that instead
             if capture::devices().is_empty() {
                 app.command("from-device", h);
+                app.wait_for_devices();
                 let note = app.dialog.as_ref().map(|d| d.note_text()).unwrap_or_default();
                 check(note.contains("Plug one in") || note.contains("sane-utils") || note.contains("ffmpeg"),
                       &format!("no plain message with nothing plugged in: {note:?}"))?;
@@ -1513,7 +1522,8 @@ impl UiTest {
             ev(app, h, r, Event::MouseUp { x: q.0, y: q.1, button: Button::Left });
             ev(app, h, r, Event::MouseDown { x: q.0, y: q.1, button: Button::Left, clicks: 2 });
             ev(app, h, r, Event::MouseUp { x: q.0, y: q.1, button: Button::Left });
-            let (x0, y0, w, hh) = app.doc.sel_bounds().ok_or("the polygon selected nothing")?;
+            let (x0, y0, x1, y1) = app.doc.sel_bounds().ok_or("the polygon selected nothing")?;
+            let (w, hh) = (x1 - x0, y1 - y0);
             check(x0 < 102 && y0 < 102 && w > 190 && hh > 150, &format!("bounds {x0},{y0} {w}x{hh}"))?;
             check(app.multi.is_none(), "the polygon is still open")?;
             app.command("select-none", h);
@@ -1634,6 +1644,7 @@ impl UiTest {
             app.remember();
             Ok(())
         });
+        crate::uitest_b10::add(&mut steps, &dir);
         step!("dark theme", |app: &mut DrawApp, _h: &mut dyn Host, r: &mut Res| {
             app.theme = folio_kit::theme::Theme::new(true, crate::app::MAROON, crate::app::ACCENT);
             let pm = shot(app, r);
