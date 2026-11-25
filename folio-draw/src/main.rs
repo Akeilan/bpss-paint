@@ -91,7 +91,7 @@ fn embroider(args: &[String]) -> i32 {
         }
     }
     let Some((hoop, hw, hh)) = emb::hoop_from(&size) else { return bad(&format!("no hoop holds {size}; the largest is {}", emb::HOOPS.last().map(|h| h.0).unwrap_or(""))) };
-    if !emb::HOOPS.iter().any(|h| h.0.eq_ignore_ascii_case(&size)) {
+    if size.to_lowercase().ends_with("mm") {
         let _ = (hw, hh);
         eprintln!("folio-draw: {size} fits the {} hoop; the design is made for that hoop", emb::HOOPS[hoop].0);
     }
