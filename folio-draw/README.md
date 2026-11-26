@@ -3,7 +3,7 @@
 A quick, uncluttered picture editor for Zorin OS and Ubuntu, in the spirit of the classic desktop
 paint program — and a machine-embroidery workshop. Part of Folio Studio.
 
-Draw is written in Rust on Folio's portable base, which it shares with [Folio Cork](../README.md):
+Draw is written in Rust on Folio's portable base, described in the [workspace README](../README.md):
 `crates/folio-platform` (the only code that talks to the operating system), `crates/folio-kit` (the
 renderer, text and ribbon) and `crates/folio-math` (the deterministic maths every engine uses). Its
 own engine is `crates/folio-draw-engine`, which depends on nothing but `folio-math`. It replaced the

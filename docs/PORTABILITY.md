@@ -22,14 +22,14 @@ Every Folio app written in Rust follows these rules. `tools/check-portability.sh
 - Text in documents is drawn from glyph outlines, not the system's text rasteriser.
 - The pixel tests use only the fonts that ship with Folio (`Text::bundled`), so a page draws the same on every machine.
 - Checked by:
-  - `cargo test`: the stored pictures in `crates/folio-kit/tests/golden` and the stored fingerprints of rendered pages and exported SVG and PDF in `folio-cork/tests/golden.txt`;
+  - `cargo test`: the stored pictures in `crates/folio-kit/tests/golden`;
   - `PORTS=1 tools/release.sh`, which repeats the tests built for the build machine's own CPU (AVX2, FMA), and again for ARM64 (the Pi 4B's CPU, with the renderer's NEON paths) under qemu. All of them must give the stored pixels and file fingerprints. These are not part of an ordinary release: see "What a release is tested on" below.
 - Known limit: the renderer works out its own curve geometry with the system's maths library in two places (rotating by an angle, which Folio doesn't use, and splitting some cubic curves). That can move an anti-aliased edge pixel on screen between systems. Saved files and exported SVG and PDF are not affected.
 
 ## 4. File formats are defined to the byte
 
 - Little-endian, UTF-8, documented in `docs/FORMATS.md`. JSON numbers are written in the shortest form that reads back exactly.
-- A file must not carry anything about the machine that wrote it. A .vsdx is a zip, and the zip library stamps each entry with the host system it is running on: Cork sets that field itself, so a drawing saved on Linux, Windows or a Pi is the same file byte for byte (found on 6 November).
+- A file must not carry anything about the machine that wrote it. A zip file carries the host system its library runs on in every entry, so an app that writes zips sets that field itself (found on 6 November in the .vsdx files of Folio Cork, since discontinued).
 - A format change bumps its `format` number, and readers keep reading every older number.
 
 ## 5. What a release is tested on
@@ -48,19 +48,4 @@ is meant for; both are Ubuntu-based, so the 22.04 and 24.04 machines are what re
 
 On a Pi 4B, the suite has to be usable, not optimal (Product Owner, 2026-11-04). Faster machines do much better.
 
-Budgets, measured by `folio-cork --bench` (no window, 1920×1080):
-
-| What | Budget on a Pi 4B |
-|---|---|
-| Open to first frame | under 2 s |
-| Scrolling a 400-shape, 380-connector board | 50 ms a frame (20 fps), average and 95th percentile |
-| Typing into a shape, keystroke to frame | 50 ms, average and 95th percentile |
-| Peak memory | 250 MB per app |
-
-- The bench runs in every release on the build machine. It scales its times by 3, about how much slower a Pi 4B runs this software renderer, to estimate the Pi.
-- On the Pi itself, run it with `FOLIO_PI_FACTOR=1`.
-- What keeps it there:
-  - Only the parts of the drawing that changed are redrawn.
-  - What's off screen is skipped.
-  - Line routes, glue points, text outlines and the minimap are kept until what they depend on changes.
-  - A test checks that a partial redraw gives exactly the pixels of a full one.
+The budgets were measured on Folio Cork's bench, which went with Cork (discontinued 26 November): open to first frame under 2 s, 50 ms a frame while scrolling or typing, and 250 MB per app. Draw is held to the same budgets.

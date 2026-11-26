@@ -1,7 +1,7 @@
 #!/bin/bash
 # X3-16: prove the program is one executable.
 #
-#   tools/one-executable.sh [folio-draw|folio-cork]
+#   tools/one-executable.sh [folio-draw]
 #
 # Builds a root holding nothing but the binary, the C runtime it links against, and a shell (the
 # scanner-and-camera step runs a stub program, and a machine with no shell could not have a scanner
