@@ -3,6 +3,19 @@
 use std::path::Path;
 use std::process::Command;
 
+/// A command for a console program that opens no console window of its own on Windows: Draw is a
+/// window program there, so each one it started (PowerShell, cmd) would flash a window up.
+pub fn command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
 #[cfg(unix)]
 pub fn print_pdf(path: &Path, copies: u32, printer: Option<&str>) -> Result<(), String> {
     // CUPS is the print system on Linux and macOS.
@@ -27,7 +40,7 @@ pub fn print_pdf(path: &Path, copies: u32, printer: Option<&str>) -> Result<(), 
         None => format!("Start-Process -FilePath '{p}' -Verb Print -WindowStyle Hidden"),
     };
     for _ in 0..copies.max(1) {
-        let r = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &verb]).status();
+        let r = command("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &verb]).status();
         if !matches!(r, Ok(st) if st.success()) {
             return Err("Windows has no program set up to print PDF files. Save as PDF and print it from a PDF viewer.".into());
         }
@@ -67,7 +80,7 @@ pub fn printers() -> Vec<String> {
     // the default printer first, then the rest
     let script = "$d = (Get-CimInstance Win32_Printer | Where-Object Default).Name; if ($d) { $d }; \
                   Get-CimInstance Win32_Printer | Where-Object { -not $_.Default } | ForEach-Object { $_.Name }";
-    Command::new("powershell")
+    command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
@@ -83,7 +96,8 @@ pub fn open_externally(path: &Path) -> Result<(), String> {
     let r = if cfg!(target_os = "macos") {
         Command::new("open").arg(path).spawn()
     } else if cfg!(windows) {
-        Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn()
+        // the shell's own "open" (cmd's start would read & and ^ in a name as its own)
+        command("rundll32").arg("url.dll,FileProtocolHandler").arg(path).spawn()
     } else {
         Command::new("xdg-open").arg(path).spawn()
     };

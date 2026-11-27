@@ -38,6 +38,10 @@ GTK version in 1.11.0 and does everything that one did.
 
 Everything stays on this computer: no cloud, no sign-in, no telemetry.
 
+## What's new in 1.15.1
+
+- Windows: printing, the printer list and wallpaper no longer flash a console window, files and addresses open through the shell, and a second Draw no longer offers to recover the first one's open files.
+
 ## What's new in 1.15.0
 
 - Runs on Windows as part of Folio Studio's MSI: no console window, printing through the default PDF program, wallpaper and file opening through Windows.

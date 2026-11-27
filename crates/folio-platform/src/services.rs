@@ -207,6 +207,13 @@ pub fn process_id() -> u32 {
 pub fn process_alive(pid: u32) -> bool {
     if cfg!(target_os = "linux") {
         Path::new(&format!("/proc/{pid}")).exists()
+    } else if cfg!(windows) {
+        // tasklist names the process in quotes, "folio-draw.exe","1234",..., when it is running
+        crate::sys::command("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
+            .unwrap_or(false)
     } else {
         false
     }
@@ -312,7 +319,7 @@ pub fn set_wallpaper(path: &Path) -> Result<(), String> {
             "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class W {{ [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int SystemParametersInfo(int a, int b, string c, int d); }}'; \
              if ([W]::SystemParametersInfo(20, 0, '{p}', 3) -eq 0) {{ exit 1 }}"
         );
-        let r = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status();
+        let r = crate::sys::command("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status();
         return match r {
             Ok(st) if st.success() => Ok(()),
             _ => Err("Windows wouldn't take the picture as its background.".into()),
@@ -389,7 +396,8 @@ pub fn open_address(url: &str) -> Result<(), String> {
     let r = if cfg!(target_os = "macos") {
         Command::new("open").arg(url).spawn()
     } else if cfg!(windows) {
-        Command::new("cmd").args(["/C", "start", ""]).arg(url).spawn()
+        // the shell's own "open" (cmd's start would cut the address at an &)
+        crate::sys::command("rundll32").arg("url.dll,FileProtocolHandler").arg(url).spawn()
     } else {
         Command::new("xdg-open").arg(url).spawn()
     };
