@@ -264,13 +264,13 @@ pub fn convert_with_office(path: &Path, to: &str) -> Result<PathBuf, String> {
     Ok(file)
 }
 
-/// Open a file or a folder in whatever the desktop uses for it (xdg-open on Linux).
+/// Open a file or a folder in whatever the desktop uses for it (xdg-open on Linux, the shell's
+/// own "open" on Windows).
 pub fn open_path(path: &Path) -> Result<(), String> {
-    use std::process::Command;
     if !path.exists() {
         return Err("That file isn't there.".into());
     }
-    Command::new("xdg-open").arg(path).spawn().map(|_| ()).map_err(|_| "Nothing on this computer is set up to open it.".to_string())
+    crate::sys::open_externally(path).map_err(|_| "Nothing on this computer is set up to open it.".to_string())
 }
 
 /// A new message in the desktop's mail program with `path` attached.
@@ -278,6 +278,15 @@ pub fn mail_file(path: &Path, subject: &str) -> Result<(), String> {
     use std::process::Command;
     if !path.exists() {
         return Err("That file isn't there.".into());
+    }
+    if cfg!(windows) {
+        // a new message in the default mail program, and the file shown in Explorer to drag in
+        let _ = open_address(&format!("mailto:?subject={}", subject.replace(' ', "%20")));
+        return Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "No mail program is set up on this computer.".to_string());
     }
     let r = Command::new("xdg-email").args(["--subject", subject, "--attach"]).arg(path).spawn();
     if r.is_ok() {
@@ -296,6 +305,19 @@ pub fn mail_file(path: &Path, subject: &str) -> Result<(), String> {
 pub fn set_wallpaper(path: &Path) -> Result<(), String> {
     use std::process::Command;
     let path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if cfg!(windows) {
+        // SystemParametersInfo(SPI_SETDESKWALLPAPER) through PowerShell, which every Windows has
+        let p = path.display().to_string().trim_start_matches(r"\\?\").replace('\'', "''");
+        let script = format!(
+            "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class W {{ [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern int SystemParametersInfo(int a, int b, string c, int d); }}'; \
+             if ([W]::SystemParametersInfo(20, 0, '{p}', 3) -eq 0) {{ exit 1 }}"
+        );
+        let r = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status();
+        return match r {
+            Ok(st) if st.success() => Ok(()),
+            _ => Err("Windows wouldn't take the picture as its background.".into()),
+        };
+    }
     let uri = format!("file://{}", path.display());
     let schemes: [(&str, &[&str]); 3] = [
         ("org.gnome.desktop.background", &["picture-uri", "picture-uri-dark"]),

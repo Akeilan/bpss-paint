@@ -1,6 +1,8 @@
 //! Folio Draw on the portable base (D3-06). This is the version that ships: it matches what the
 //! GTK one did, down to the file formats and the shape-layer descriptions, so documents move
 //! between them.
+// a window program on Windows, not a console one (its test output still goes to a pipe)
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod clip;

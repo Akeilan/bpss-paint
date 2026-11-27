@@ -18,7 +18,24 @@ pub fn print_pdf(path: &Path, copies: u32, printer: Option<&str>) -> Result<(), 
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn print_pdf(path: &Path, copies: u32, printer: Option<&str>) -> Result<(), String> {
+    // the PDF program's own print command (the shell's "print" / "printto" verbs), once a copy
+    let p = path.display().to_string().replace('\'', "''");
+    let verb = match printer {
+        Some(n) => format!("Start-Process -FilePath '{p}' -Verb PrintTo -ArgumentList '\"{}\"' -WindowStyle Hidden", n.replace('\'', "''")),
+        None => format!("Start-Process -FilePath '{p}' -Verb Print -WindowStyle Hidden"),
+    };
+    for _ in 0..copies.max(1) {
+        let r = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &verb]).status();
+        if !matches!(r, Ok(st) if st.success()) {
+            return Err("Windows has no program set up to print PDF files. Save as PDF and print it from a PDF viewer.".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn print_pdf(_path: &Path, _copies: u32, _printer: Option<&str>) -> Result<(), String> {
     Err("Printing isn't available on this system yet. Export to PDF and print that instead.".into())
 }
@@ -45,7 +62,19 @@ pub fn printers() -> Vec<String> {
     out
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn printers() -> Vec<String> {
+    // the default printer first, then the rest
+    let script = "$d = (Get-CimInstance Win32_Printer | Where-Object Default).Name; if ($d) { $d }; \
+                  Get-CimInstance Win32_Printer | Where-Object { -not $_.Default } | ForEach-Object { $_.Name }";
+    Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn printers() -> Vec<String> {
     Vec::new()
 }
