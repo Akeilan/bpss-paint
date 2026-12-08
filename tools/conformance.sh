@@ -1,6 +1,6 @@
 #!/bin/bash
 # X3-13: window conformance for a platform backend, on a real display (X11, or Wayland through
-# folio-suite/tests/wl.sh). Needs xdotool and xwd.   conformance.sh [path/to/conform]
+# bpss/tests/wl.sh). Needs xdotool and xwd.   conformance.sh [path/to/conform]
 # Input goes to $XTEST_DISPLAY (the X display behind a nested Wayland session) or $DISPLAY.
 BIN=${1:-$(dirname "$0")/../target/debug/examples/conform}
 XD=${XTEST_DISPLAY:-$DISPLAY}
@@ -57,12 +57,12 @@ ok $([ "$CENTRE" = 3366cc ]; echo $?) "pixels are shown unchanged (centre #$CENT
 SIZE=$(grep '^PAINT' "$LOG" | tail -1 | cut -d' ' -f2)
 ok $([ "$SIZE" = "$((EX-OX+1))x$((EY-OY+1))" ]; echo $?) "the painted size is the window's size ($SIZE)"
 if [ -z "$WAYLAND_DISPLAY" ]; then
-  DISPLAY=$XD xprop -name folio-conform-ready WM_NAME >/dev/null 2>&1; ok $? "the title is set"
+  DISPLAY=$XD xprop -name bpss-conform-ready WM_NAME >/dev/null 2>&1; ok $? "the title is set"
 fi
 # Input, in the middle of the window. With no window manager (a bare X server), give the
 # window the keyboard the way a window manager would.
 if [ -z "$WAYLAND_DISPLAY" ] && ! DISPLAY=$XD xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q window; then
-  DISPLAY=$XD xdotool search --name folio-conform-ready windowfocus --sync 2>/dev/null
+  DISPLAY=$XD xdotool search --name bpss-conform-ready windowfocus --sync 2>/dev/null
 fi
 MX=$(( (OX+EX)/2 )); MY=$(( (OY+EY)/2 ))
 x mousemove $MX $MY; x click 1; sleep 0.6

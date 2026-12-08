@@ -1,0 +1,10 @@
+[package]
+name = "bpss-paint-engine"
+version = "0.3.0"
+edition = "2021"
+description = "Paint's engine: layers, brushes, shapes, selection, undo, embroidery and its own image codecs"
+license.workspace = true
+
+# Only the deterministic maths: every codec and raster routine is written here.
+[dependencies]
+bpss-math = { version = "0.3.0", path = "../bpss-math" }

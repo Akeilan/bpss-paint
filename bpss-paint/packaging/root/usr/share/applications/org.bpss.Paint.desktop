@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Paint
+GenericName=Drawing Program
+Comment=Part of the Basic Productivity Software Suite
+Exec=bpss-paint %F
+Icon=bpss-paint
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+MimeType=image/png;image/jpeg;image/bmp;image/gif;image/webp;image/tiff;image/vnd.microsoft.icon;image/x-icon;image/openraster;image/vnd.adobe.photoshop;image/x-photoshop;
+Keywords=paint;draw;picture;image;mockup;layers;embroidery;stitch;
+StartupWMClass=org.bpss.Paint
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Picture
+Exec=bpss-paint

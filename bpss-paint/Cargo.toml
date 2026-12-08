@@ -1,0 +1,12 @@
+[package]
+name = "bpss-paint"
+version = "1.16.0"
+edition = "2021"
+description = "Paint on the portable base (D3-06): the Rust port of the drawing app"
+license.workspace = true
+
+[dependencies]
+bpss-kit = { version = "0.3.0", path = "../crates/bpss-kit" }
+bpss-paint-engine = { version = "0.3.0", path = "../crates/bpss-paint-engine" }
+pdf-writer = "0.15.0"
+serde_json = "1.0.154"

@@ -1,0 +1,23 @@
+Paint (bpss-paint) and the suite's fonts package (bpss-fonts), part of the Basic Productivity
+Software Suite. Copyright (c) 2026 BPSS contributors. MIT License; see LICENSE.
+
+Third-party material shipped in the packages
+--------------------------------------------
+- Fonts, compiled into Paint and installed by bpss-fonts under /usr/share/bpss/fonts:
+  Carlito (SIL Open Font License 1.1) and Liberation Serif and Mono (SIL Open Font License 1.1),
+  metric-compatible stand-ins for common office fonts. Their licences are beside them.
+
+Rust crates compiled into Paint
+-------------------------------
+About 300 crates from crates.io, each under one or more of: MIT, Apache-2.0 (some with the LLVM
+exception), BSD-2-Clause, BSD-3-Clause, BSL-1.0, ISC, Zlib, Unlicense, Unicode-3.0, 0BSD.
+Three are dual-licensed with a GNU licence as one choice, and are used under the other:
+self_cell (Apache-2.0, or GPL-2.0-only) and r-efi (MIT or Apache-2.0, or LGPL-2.1-or-later;
+built only for UEFI, never for this program). `cargo deny --all-features check licenses` checks
+every crate against deny.toml.
+
+Used at run time, installed by the system (not shipped)
+-------------------------------------------------------
+- The C library, X11, XCB, xkbcommon and Wayland client libraries.
+- Recommended: cups-client, xdg-utils, wl-clipboard or xclip, sane-utils (scanners), ffmpeg
+  (cameras).

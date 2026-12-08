@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/folio-math", "crates/folio-platform", "crates/folio-kit", "crates/folio-draw-engine", "folio-draw"]
+members = ["crates/bpss-math", "crates/bpss-platform", "crates/bpss-kit", "crates/bpss-paint-engine", "bpss-paint"]
 
 [workspace.package]
 version = "0.3.0"

@@ -1,0 +1,9 @@
+[package]
+name = "bpss-math"
+version = "0.3.0"
+edition = "2021"
+description = "Deterministic maths for the suite: the same bits on every CPU and OS (X3-12)"
+license.workspace = true
+
+[dependencies]
+libm = "0.2.16"

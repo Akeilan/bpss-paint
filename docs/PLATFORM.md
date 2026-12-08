@@ -1,18 +1,18 @@
 # The platform layer contract (X3-13)
 
-`crates/folio-platform` is everything Folio needs from an operating system. A port to a new system is a new implementation of this crate. The toolkit and apps above it don't change.
+`crates/bpss-platform` is everything the suite needs from an operating system. A port to a new system is a new implementation of this crate. The toolkit and apps above it don't change.
 
 **A backend is done when it passes the conformance suite:**
-- `cargo test -p folio-platform --features audio` for the services;
+- `cargo test -p bpss-platform --features audio` for the services;
 - `tools/conformance.sh` for the window, on a real display.
 
 ## Window, pixels, keyboard and mouse
 
 - `run(app, WindowSpec) -> exit code` opens one window and drives an `App` until it asks to exit.
 - **Window:**
-  - Borderless. Folio draws its own title bar.
+  - Borderless. The app draws its own title bar.
   - Resizable, with a minimum of 640×420 logical pixels.
-  - Has an app id (`folio-<app>`) for the taskbar and the desktop file, and an icon.
+  - Has an app id (`bpss-<app>`) for the taskbar and the desktop file, and an icon.
 - **Pixels:**
   - The app paints the whole window into premultiplied RGBA8 (`w * h * 4` bytes, rows top to bottom, no padding) in `App::paint`.
   - The backend shows exactly those pixels, with no scaling or colour management.
@@ -57,7 +57,7 @@
 | Function | Contract |
 |---|---|
 | `atomic_write(path, bytes)` | Never leaves a half-written file. The old file survives any failure. |
-| `config_dir(app)` | Linux `$XDG_CONFIG_HOME/<app>`, Windows `%APPDATA%\<app>`, macOS `~/Library/Application Support/<app>`. `FOLIO_CONFIG_DIR` overrides it. |
+| `config_dir(app)` | Linux `$XDG_CONFIG_HOME/<app>`, Windows `%APPDATA%\<app>`, macOS `~/Library/Application Support/<app>`. `BPSS_CONFIG_DIR` overrides it. |
 | `home_dir`, `documents_dir`, `places` | What the Open and Save panes offer. |
 | `temp_dir`, `temp_file` | Temporary files. |
 | `font_dirs` | Where the bundled fonts are. |
@@ -77,10 +77,10 @@
 
 | Function | Contract |
 |---|---|
-| `user_name()` | Who is signed in, for comments. `FOLIO_USER` overrides it. |
+| `user_name()` | Who is signed in, for comments. `BPSS_USER` overrides it. |
 | `random_bytes`, `random_u64` | The system's secure random source. |
 | `memory_used`, `memory_peak` | Resident memory, for the budgets in PORTABILITY.md. |
-| `setting`, `set_setting` | The few environment overrides Folio reads. |
+| `setting`, `set_setting` | The few environment overrides the app reads. |
 
 ### Pictures from a scanner or a camera (`capture`)
 
@@ -95,14 +95,14 @@ Linux drives scanners through SANE's `scanimage` and cameras through ffmpeg's `v
 distribution. Neither is a dependency: when one is absent the app says which package to install and
 leaves the picture alone. A port replaces this module with the system's own scanning and camera
 services (WIA and Media Foundation on Windows, ImageCaptureCore and AVFoundation on macOS); nothing
-above the platform layer changes. `FOLIO_NO_CAPTURE=1` makes a machine look as if it has neither
-tool, and `FOLIO_CAPTURE_STUB` points both at one program, which is how the window test proves the
-arguments Folio builds without a scanner on the bench.
+above the platform layer changes. `BPSS_NO_CAPTURE=1` makes a machine look as if it has neither
+tool, and `BPSS_CAPTURE_STUB` points both at one program, which is how the window test proves the
+arguments the app builds without a scanner on the bench.
 
 ## Backends
 
 | System | State |
 |---|---|
 | Linux, X11 and Wayland | Done (winit + softbuffer + arboard, cpal for sound). |
-| Windows | Builds and runs, proven once on 6 November and not to be tested again — releases are held to Linux (see PORTABILITY.md rule 5). The workspace cross-builds for `x86_64-pc-windows-gnu` with no code changes, every test passed under wine, and Draw's window test ran start to finish; the files written match the Linux ones byte for byte. To repeat it by hand: `RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR=/tmp/folio-win FOLIO_FONTS='Z:\path\to\fonts' cargo test --config tools/win64.toml -Z build-std=std,panic_abort,panic_unwind --target x86_64-pc-windows-gnu --workspace`. What remains: printing (currently "export to PDF"), the conformance suite on a real Windows machine, and an installer that puts the fonts beside the .exe. |
+| Windows | Builds and runs, proven once on 6 November and not to be tested again — releases are held to Linux (see PORTABILITY.md rule 5). The workspace cross-builds for `x86_64-pc-windows-gnu` with no code changes, every test passed under wine, and Draw's window test ran start to finish; the files written match the Linux ones byte for byte. To repeat it by hand: `RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR=/tmp/bpss-win BPSS_FONTS='Z:\path\to\fonts' cargo test --config tools/win64.toml -Z build-std=std,panic_abort,panic_unwind --target x86_64-pc-windows-gnu --workspace`. What remains: printing (currently "export to PDF"), the conformance suite on a real Windows machine, and an installer that puts the fonts beside the .exe. |
 | macOS | Not a target and not to be proven (Product Owner, 2026-11-06). The rules keep it reachable — the same crates cover it and the layer has no per-OS code — but nobody is to spend time on it. |
