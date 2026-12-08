@@ -304,6 +304,17 @@ pub fn config_dir(app: &str) -> PathBuf {
     base.join(app)
 }
 
+/// The files where the desktop keeps this user's own file-type defaults (`mimeapps.list` in the
+/// config folder and in the applications folder under the data folder), on Linux. Empty elsewhere.
+pub fn file_type_defaults() -> Vec<PathBuf> {
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".config"));
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".local/share"));
+    vec![config.join("mimeapps.list"), data.join("applications").join("mimeapps.list")]
+}
+
 pub fn home_dir() -> PathBuf {
     if cfg!(windows) {
         std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"))

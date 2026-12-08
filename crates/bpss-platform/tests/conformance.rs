@@ -37,13 +37,13 @@ fn sockets_carry_bytes_both_ways() {
     let addr = l.local_addr().unwrap();
     let t = spawn("conf-server", move || {
         let (mut s, _) = l.accept().unwrap();
-        let mut b = [0u8; 5];
+        let mut b = [0u8; 4];
         s.read_exact(&mut b).unwrap();
         s.write_all(&b.map(|c| c.to_ascii_uppercase())).unwrap();
     });
     let mut c = net::connect(&addr, Duration::from_secs(2)).unwrap();
     c.write_all(b"bpss").unwrap();
-    let mut b = [0u8; 5];
+    let mut b = [0u8; 4];
     c.read_exact(&mut b).unwrap();
     assert_eq!(&b, b"BPSS");
     t.join().unwrap();

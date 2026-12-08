@@ -44,6 +44,13 @@ for m in ${MACHINES:-/srv/jammy /srv/nolo /srv/noble}; do
     apt-get install -y -q /tmp/bpss-fonts_${FV}_all.deb /tmp/bpss-paint_${V}_amd64.deb >/tmp/draw-install.log 2>&1 || tail -5 /tmp/draw-install.log
     dpkg -l bpss-fonts bpss-paint | tail -2 | awk '{print \$1, \$2, \$3}'; bpss-paint --version"
   chroot $m bash -c "rm -rf /tmp/draw-ui; DISPLAY=:$XD WAYLAND_DISPLAY= timeout 300 bpss-paint --ui-test /tmp/draw-ui 2>&1 | grep -E '^FAIL|passed'; rm -rf /tmp/draw-hl; DISPLAY= WAYLAND_DISPLAY= timeout 300 bpss-paint --ui-test /tmp/draw-hl --headless | grep -E '^FAIL|passed' | sed 's/^/no display: /'; bpss-paint --embroider /tmp/bands.png -o /tmp/draw-cli.pes --size 4x4 --colours 4 | tail -1; ls /usr/share/bpss/fonts/Carlito-Regular.ttf >/dev/null && echo 'bundled fonts installed'; ls /usr/share/icons/hicolor/48x48/apps/bpss-paint.png >/dev/null && echo 'icons installed'"
+  # the first start under the new name: settings copied from the old folder (kept), file-type defaults moved, MIME handler
+  chroot $m bash -c "T=\$(mktemp -d); mkdir -p \$T/c/folio-draw \$T/d/applications; echo 'zoom=2' > \$T/c/folio-draw/settings.txt
+    printf '[Default Applications]\nimage/png=org.folio.Draw.desktop\n' > \$T/d/applications/mimeapps.list
+    XDG_CONFIG_HOME=\$T/c XDG_DATA_HOME=\$T/d DISPLAY=:$XD WAYLAND_DISPLAY= timeout 8 bpss-paint >/dev/null 2>&1
+    [ -f \$T/c/bpss-paint/settings.txt ] && [ -f \$T/c/folio-draw/settings.txt ] && echo 'settings carried over: ok' || echo 'FAIL settings not carried over'
+    grep -q 'image/png=org.bpss.Paint.desktop;' \$T/d/applications/mimeapps.list && echo 'file-type defaults moved: ok' || echo 'FAIL file-type defaults'
+    update-desktop-database /usr/share/applications 2>/dev/null; grep -q 'image/png=.*org.bpss.Paint.desktop' /usr/share/applications/mimeinfo.cache && echo 'MIME handler registered: ok' || echo 'FAIL no MIME handler'; rm -rf \$T"
 done
 echo "== Wayland (Weston) on 24.04"
 cp /home/claude/bpss-suite/tests/wl.sh /srv/noble/tmp/wl.sh

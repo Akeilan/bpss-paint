@@ -1,7 +1,7 @@
 //! The first start under the new name (1.16): the settings, recovery copies and backgrounds kept
 //! under the old name are copied over, and the old folder is left as it was, so going back to an
 //! older version loses nothing. File-type defaults made for the old desktop id move to this one.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// This app's settings folder and desktop id before the BPSS rename.
 const OLD_NAME: &str = "folio-draw";
@@ -15,10 +15,7 @@ pub fn run() {
     if !new.exists() && old.is_dir() {
         let _ = copy_tree(&old, &new);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
-    for f in [config.join("mimeapps.list"), data.join("applications/mimeapps.list")] {
+    for f in bpss_kit::platform::file_type_defaults() {
         move_defaults(&f, OLD_DESKTOP_ID, DESKTOP_ID);
     }
 }
@@ -73,7 +70,7 @@ mod tests {
 
     #[test]
     fn defaults_move_to_the_new_id() {
-        let d = std::env::temp_dir().join(format!("bpss-paint-mig-{}", std::process::id()));
+        let d = bpss_kit::platform::temp_dir().join(format!("bpss-paint-mig-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("mimeapps.list");
         std::fs::write(&f, format!("[Default Applications]\nimage/png={OLD_DESKTOP_ID};gimp.desktop;\nimage/jpeg=eog.desktop\n[Added Associations]\nimage/gif={OLD_DESKTOP_ID};{DESKTOP_ID};\n")).unwrap();
@@ -87,7 +84,7 @@ mod tests {
 
     #[test]
     fn settings_are_copied_and_the_old_folder_kept() {
-        let d = std::env::temp_dir().join(format!("bpss-paint-copy-{}", std::process::id()));
+        let d = bpss_kit::platform::temp_dir().join(format!("bpss-paint-copy-{}", std::process::id()));
         let (old, new) = (d.join("old"), d.join("new"));
         std::fs::create_dir_all(old.join("recovery")).unwrap();
         std::fs::write(old.join("settings.txt"), "zoom=2\n").unwrap();
