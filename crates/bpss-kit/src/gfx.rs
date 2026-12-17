@@ -157,6 +157,27 @@ pub fn fill_rect(pm: &mut Pixmap, r: Rect, c: Color) {
     }
 }
 
+/// Fill left to right: `a` up to `stop` (0..1) of the width, then blending to `b` at the right.
+pub fn fill_hgradient(pm: &mut Pixmap, r: Rect, a: Color, stop: f32, b: Color) {
+    if a == b {
+        return fill_rect(pm, r, a);
+    }
+    let Some(rect) = r.to_sk() else { return };
+    let Some(shader) = sk::LinearGradient::new(
+        sk::Point::from_xy(r.x, r.y),
+        sk::Point::from_xy(r.right(), r.y),
+        vec![sk::GradientStop::new(0.0, a.to_sk()), sk::GradientStop::new(stop, a.to_sk()),
+             sk::GradientStop::new(1.0, b.to_sk())],
+        sk::SpreadMode::Pad,
+        sk::Transform::identity(),
+    ) else {
+        return fill_rect(pm, r, a);
+    };
+    let mut p = Paint::default();
+    p.shader = shader;
+    pm.fill_rect(rect, &p, sk::Transform::identity(), None);
+}
+
 pub fn rounded_path(r: Rect, rad: f32) -> Option<sk::Path> {
     let rad = rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
     let mut pb = PathBuilder::new();

@@ -219,6 +219,8 @@ pub struct DrawApp {
     pub path: Option<PathBuf>,
     saved_changes: u64,
     pub theme: Theme,
+    /// the field round the picture: grey, the suite's picture or glass (look.json)
+    pub backdrop: bpss_kit::backdrop::Backdrop,
     pub s: f32,
     pub w: f32,
     pub h: f32,
@@ -348,6 +350,7 @@ impl DrawApp {
             path,
             saved_changes: saved,
             theme: Theme::new(false, MAROON, ACCENT),
+            backdrop: bpss_kit::backdrop::Backdrop::new(),
             s: 1.0,
             w: 1280.0,
             h: 800.0,
@@ -4373,7 +4376,8 @@ impl DrawApp {
         let c = self.canvas;
         let (cw, ch) = (c.w.max(1.0) as u32, c.h.max(1.0) as u32);
         let Some(mut cv) = sk::Pixmap::new(cw, ch) else { return };
-        cv.fill(self.theme.canvas.to_sk());
+        let (dark, grey) = (self.theme.dark, self.theme.canvas);
+        self.backdrop.paint(&mut cv, dark, grey);
         let (ox, oy) = ((0.0 - self.scroll.0) * self.zoom, (0.0 - self.scroll.1) * self.zoom);
         let (iw, ih) = (self.doc.w as f32 * self.zoom, self.doc.h as f32 * self.zoom);
         let img = Rect::new(ox, oy, iw, ih);
