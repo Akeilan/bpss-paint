@@ -54,7 +54,27 @@ const KIT_ICONS: &[(&str, &str)] = &[
     ("folder", "<path d='M3 7a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'/>"),
     ("arrow-up", "<path d='M12 19V5M6 11l6-6 6 6'/>"),
     ("file", "<path d='M6 3h8l4 4v14H6z'/><path d='M14 3v4h4'/>"),
+    // the title bar's own buttons (chrome.rs): kept here, not in an app, so every app has them
+    ("win-min", "<path d='M5 12h14'/>"),
+    ("win-max", "<rect x='5' y='5' width='14' height='14'/>"),
+    ("win-restore", "<rect x='5' y='8' width='11' height='11'/><path d='M8 8V5h11v11h-3'/>"),
+    ("win-close", "<path d='M6 6l12 12M18 6L6 18'/>"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The title bar draws these whatever app it is in; a missing one leaves a blank button.
+    #[test]
+    fn title_bar_icons_are_built_in() {
+        let mut i = Icons::new();
+        for name in ["win-min", "win-max", "win-restore", "win-close"] {
+            let px = i.get(name, 12, Color::hex(0x000000), Color::hex(0x000000)).expect(name);
+            assert!(px.pixels().iter().any(|p| p.alpha() > 0), "{name} draws nothing");
+        }
+    }
+}
 
 impl Default for Icons {
     fn default() -> Self {

@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "bpss-paint"
-version = "1.17.0"
+version = "1.18.0"
 dependencies = [
  "bpss-kit",
  "bpss-paint-engine",
@@ -212,6 +212,7 @@ dependencies = [
  "smithay-clipboard",
  "softbuffer",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

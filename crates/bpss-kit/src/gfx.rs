@@ -178,6 +178,24 @@ pub fn fill_hgradient(pm: &mut Pixmap, r: Rect, a: Color, stop: f32, b: Color) {
     pm.fill_rect(rect, &p, sk::Transform::identity(), None);
 }
 
+/// Fill `r` with a left-to-right gradient through the given stops (offset 0..1, colour).
+pub fn fill_hgradient_stops(pm: &mut Pixmap, r: Rect, stops: &[(f32, Color)]) {
+    let Some(&(_, first)) = stops.first() else { return };
+    let Some(rect) = r.to_sk() else { return };
+    let Some(shader) = sk::LinearGradient::new(
+        sk::Point::from_xy(r.x, r.y),
+        sk::Point::from_xy(r.right(), r.y),
+        stops.iter().map(|(o, c)| sk::GradientStop::new(*o, c.to_sk())).collect(),
+        sk::SpreadMode::Pad,
+        sk::Transform::identity(),
+    ) else {
+        return fill_rect(pm, r, first);
+    };
+    let mut p = Paint::default();
+    p.shader = shader;
+    pm.fill_rect(rect, &p, sk::Transform::identity(), None);
+}
+
 pub fn rounded_path(r: Rect, rad: f32) -> Option<sk::Path> {
     let rad = rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
     let mut pb = PathBuilder::new();
