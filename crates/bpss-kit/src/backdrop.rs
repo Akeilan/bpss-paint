@@ -1,8 +1,8 @@
 //! The field round the picture (Solarpunk Dream): grey, a picture, or glass. One setting for the
 //! whole suite, in `<config>/bpss/look.json` (`{"backdrop": "grey" | "picture" | "glass",
 //! "picture": "/path"}`), written by any app's Options; every app follows a change at once.
-//! The GTK apps read it with backdrop.py. Here glass shows the picture: this window is drawn
-//! opaque.
+//! The GTK apps read it with backdrop.py. Glass needs the platform's see-through window
+//! (`bpss_platform::glass_capable`); where there is none it shows the picture instead.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -10,6 +10,8 @@ use std::time::SystemTime;
 use crate::gfx::{self, sk, Color, Rect};
 
 pub const GREY: Color = Color::hex(0xE6E6E6);
+/// Glass: a light warm veil over the blurred desktop, as backdrop.py's TINT (0.96, 0.94, 0.86, 0.18).
+pub const TINT: Color = Color::rgba(245, 240, 219, 46);
 const DEFAULT_NAME: &str = "river.jpg";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,23 +38,7 @@ pub fn look_file() -> PathBuf {
 
 /// The suite's own picture, from whichever BPSS app installed it.
 pub fn default_picture() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::vars_os()
-        .filter(|(k, _)| {
-            let k = k.to_string_lossy();
-            k.starts_with("BPSS") && k.ends_with("SHARE")
-        })
-        .map(|(_, v)| PathBuf::from(v).join("backdrops"))
-        .collect();
-    if let Ok(rd) = std::fs::read_dir("/usr/share") {
-        let mut more: Vec<PathBuf> = rd
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("bpss"))
-            .map(|e| e.path().join("backdrops"))
-            .collect();
-        more.sort();
-        dirs.extend(more);
-    }
-    dirs.into_iter().map(|d| d.join(DEFAULT_NAME)).find(|p| p.is_file())
+    bpss_platform::suite_share_dirs().into_iter().map(|d| d.join("backdrops").join(DEFAULT_NAME)).find(|p| p.is_file())
 }
 
 impl Backdrop {
@@ -83,17 +69,27 @@ impl Backdrop {
         self.picture = picture;
     }
 
+    /// The mode to show: glass only where the window can be see-through.
     pub fn mode(&mut self) -> Mode {
         self.refresh();
-        self.mode.clone().unwrap_or(Mode::Picture)
+        match self.mode.clone().unwrap_or(Mode::Picture) {
+            Mode::Glass if !bpss_platform::glass_capable() => Mode::Picture,
+            m => m,
+        }
+    }
+
+    /// Whether the window should be see-through and blurred now (for `Host::set_blur`).
+    pub fn wants_blur(&mut self) -> bool {
+        self.mode() == Mode::Glass
     }
 
     /// Fill a field of `w` x `h` pixels (all of it; the picture stays put whatever is scrolled).
     pub fn paint(&mut self, pm: &mut sk::Pixmap, dark: bool, dark_grey: Color) {
         let grey = if dark { dark_grey } else { GREY };
-        if self.mode() == Mode::Grey {
-            pm.fill(grey.to_sk());
-            return;
+        match self.mode() {
+            Mode::Grey => return pm.fill(grey.to_sk()),
+            Mode::Glass => return pm.fill(TINT.to_sk()),
+            Mode::Picture => {}
         }
         let (w, h) = (pm.width(), pm.height());
         if !matches!(&self.scaled, Some((sw, sh, _)) if *sw == w && *sh == h) {
@@ -144,7 +140,7 @@ mod tests {
 
     #[test]
     fn reads_the_setting() {
-        let d = std::env::temp_dir().join(format!("bpss-backdrop-{}", std::process::id()));
+        let d = bpss_platform::temp_file("bpss-backdrop", "d");
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("look.json");
         std::fs::write(&f, br#"{"backdrop": "grey", "picture": ""}"#).unwrap();

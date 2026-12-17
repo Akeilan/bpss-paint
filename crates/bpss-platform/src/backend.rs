@@ -25,6 +25,51 @@ struct WinHost {
     want_redraw: bool,
     want_close: bool,
     last_cursor: Option<Cursor>,
+    /// Glass: the X11 link that sets the blur, and whether it is on now.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    glass: Option<glass::Glass>,
+    blur: bool,
+}
+
+/// Glass on X11: a see-through (32-bit) window, and the property that asks the compositing
+/// window manager to blur what is behind it (_KDE_NET_WM_BLUR_BEHIND_REGION; empty = all of it).
+#[cfg(all(unix, not(target_os = "macos")))]
+mod glass {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    pub struct Glass {
+        conn: RustConnection,
+        window: u32,
+        atom: u32,
+    }
+
+    /// Whether a compositing window manager runs on this X display.
+    pub fn compositor_running() -> bool {
+        let Ok((conn, screen)) = x11rb::connect(None) else { return false };
+        let name = format!("_NET_WM_CM_S{screen}");
+        let Some(atom) = conn.intern_atom(false, name.as_bytes()).ok().and_then(|c| c.reply().ok()) else { return false };
+        conn.get_selection_owner(atom.atom).ok().and_then(|c| c.reply().ok()).map(|r| r.owner != 0).unwrap_or(false)
+    }
+
+    impl Glass {
+        pub fn new(window: u32) -> Option<Glass> {
+            let (conn, _) = x11rb::connect(None).ok()?;
+            let atom = conn.intern_atom(false, b"_KDE_NET_WM_BLUR_BEHIND_REGION").ok()?.reply().ok()?.atom;
+            Some(Glass { conn, window, atom })
+        }
+
+        pub fn set(&self, on: bool) {
+            let _ = if on {
+                self.conn.change_property32(PropMode::REPLACE, self.window, self.atom, AtomEnum::CARDINAL, &[]).map(|_| ())
+            } else {
+                self.conn.delete_property(self.window, self.atom).map(|_| ())
+            };
+            let _ = self.conn.flush();
+        }
+    }
 }
 
 impl Host for WinHost {
@@ -160,6 +205,17 @@ impl Host for WinHost {
         }
         false
     }
+    fn set_blur(&mut self, on: bool) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some(g) = &self.glass {
+            if self.blur != on {
+                g.set(on);
+                self.blur = on;
+                self.want_redraw = true;
+            }
+        }
+        let _ = on;
+    }
     fn now(&self) -> Duration {
         self.start.elapsed()
     }
@@ -283,6 +339,17 @@ impl WinHost {
     }
 }
 
+/// The X11 window id behind a winit window, if it is an X11 one.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn x11_window_id(window: &Window) -> Option<u32> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    }
+}
+
 /// GNOME and its relatives (Zorin, Ubuntu) keep the dark preference in gsettings.
 fn linux_dark_preference() -> Option<bool> {
     if !cfg!(target_os = "linux") {
@@ -341,8 +408,12 @@ impl<A: App> Runner<A> {
             return;
         }
         let Ok(mut buf) = surface.buffer_mut() else { return };
+        // A see-through window reads the top byte as opacity: the app's own (premultiplied)
+        // alpha while glass is on, fully opaque otherwise, so nothing else can show through.
+        let glass = host.blur;
         for (dst, px) in buf.iter_mut().zip(self.pixels.chunks_exact(4)) {
-            *dst = (px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32;
+            let a = if glass { px[3] as u32 } else { 0xFF };
+            *dst = a << 24 | (px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32;
         }
         let _ = buf.present();
     }
@@ -433,6 +504,16 @@ impl<A: App> ApplicationHandler for Runner<A> {
             attrs = WindowAttributesExtX11::with_name(attrs, self.spec.app_id.clone(), self.spec.app_id.clone());
             attrs = WindowAttributesExtWayland::with_name(attrs, self.spec.app_id.clone(), "");
         }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let see_through = {
+            use winit::platform::x11::ActiveEventLoopExtX11;
+            el.is_x11() && glass::compositor_running()
+        };
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let see_through = false;
+        if see_through {
+            attrs = attrs.with_transparent(true);
+        }
         let window = match el.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -458,7 +539,12 @@ impl<A: App> ApplicationHandler for Runner<A> {
             want_redraw: true,
             want_close: false,
             last_cursor: None,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            glass: if see_through { x11_window_id(&window).and_then(glass::Glass::new) } else { None },
+            blur: false,
         });
+        #[cfg(all(unix, not(target_os = "macos")))]
+        crate::set_glass_capable(self.host.as_ref().map(|h| h.glass.is_some()).unwrap_or(false));
         let (w, h, scale) = (self.size.0, self.size.1, self.scale);
         self.send(Event::Resized { w, h, scale });
         window.request_redraw();

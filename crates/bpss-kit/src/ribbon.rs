@@ -346,7 +346,17 @@ impl Ribbon {
         let s = cx.s;
         let t = cx.theme.clone();
         let tab_h = TAB_H * s;
-        gfx::fill_rect(cx.pm, Rect::new(r.x, r.y, r.w, tab_h), t.tabs);
+        let wash = t.ribbon_wash();
+        let full = Rect::new(r.x, r.y, r.w, if self.collapsed { tab_h } else { tab_h + BODY_H * s });
+        match &wash {
+            Some(stops) => gfx::fill_hgradient_stops(cx.pm, full, stops),
+            None => gfx::fill_rect(cx.pm, Rect::new(r.x, r.y, r.w, tab_h), t.tabs),
+        }
+        // the tab underline and hover over the wash: gold, and a light veil
+        let (underline, tab_hover) = match wash {
+            Some(_) => (Color::hex(0xE0A230), Color::rgba(255, 255, 255, 115)),
+            None => (t.accent, t.hover),
+        };
         // File tab.
         let mut x = r.x + 6.0 * s;
         let fw = cx.measure(&self.file_label, 13.0, false) + 26.0 * s;
@@ -362,11 +372,11 @@ impl Ribbon {
             let w = cx.measure(&tab.label, 13.0, i == self.active) + 22.0 * s;
             let tr = Rect::new(x, r.y, w, tab_h);
             if self.hover == Some(Hit::Tab(i)) && i != self.active {
-                gfx::fill_round(cx.pm, tr.inset(3.0 * s), 4.0 * s, t.hover);
+                gfx::fill_round(cx.pm, tr.inset(3.0 * s), 4.0 * s, tab_hover);
             }
             cx.label(&tab.label, tr, 13.0, t.text, i == self.active, Align::Center);
             if i == self.active && !self.collapsed {
-                gfx::fill_round(cx.pm, Rect::new(tr.x + 8.0 * s, tr.bottom() - 3.0 * s, tr.w - 16.0 * s, 3.0 * s), 1.5 * s, t.accent);
+                gfx::fill_round(cx.pm, Rect::new(tr.x + 8.0 * s, tr.bottom() - 3.0 * s, tr.w - 16.0 * s, 3.0 * s), 1.5 * s, underline);
             }
             tab_rects.push(tr);
             x += w;
@@ -394,8 +404,12 @@ impl Ribbon {
             return;
         }
         let body = Rect::new(r.x, r.y + tab_h, r.w, BODY_H * s);
-        gfx::fill_rect(cx.pm, body, t.ribbon);
-        gfx::hline(cx.pm, r.x, r.right(), body.bottom() - 1.0, t.border);
+        if wash.is_some() {
+            gfx::fill_rect(cx.pm, Rect::new(r.x, body.bottom() - 2.0 * s, r.w, 2.0 * s), Color::hex(0xC98F22));
+        } else {
+            gfx::fill_rect(cx.pm, body, t.ribbon);
+            gfx::hline(cx.pm, r.x, r.right(), body.bottom() - 1.0, t.border);
+        }
         let tab = self.tabs[self.active].clone();
         // Decide which groups collapse to fit.
         let mut widths = Vec::new();

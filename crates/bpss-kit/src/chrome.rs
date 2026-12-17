@@ -116,7 +116,12 @@ impl TitleBar {
             (TitleHit::Close, close, "win-close"),
         ] {
             let hov = self.hover == Some(h);
-            if hov {
+            if !t.dark {
+                // over the sunny end: a soft backing in the app colour keeps the buttons clear
+                let back = if hov && h == TitleHit::Close { Color::hex(0xC42B1C) }
+                           else { t.app.with_alpha(if hov { 190 } else { 115 }) };
+                gfx::fill_round(cx.pm, Rect::new(br.x + 1.0 * s, br.y + 5.0 * s, br.w - 2.0 * s, br.h - 10.0 * s), 6.0 * s, back);
+            } else if hov {
                 let c = if h == TitleHit::Close { Color::hex(0xC42B1C) } else { fg.with_alpha(28) };
                 gfx::fill_rect(cx.pm, br, c);
             }
@@ -132,7 +137,8 @@ impl TitleBar {
             f.paint(cx, Rect::new(sr.x + 8.0 * s, sr.y, sr.w - 30.0 * s, sr.h));
             f.rect = sr;
             if f.text.is_empty() && !f.focused {
-                cx.label("Search (Alt+Q)", Rect::new(sr.x + 8.0 * s, sr.y, sr.w - 30.0 * s, sr.h), 12.0, fg.with_alpha(150), false, Align::Left);
+                // the field paints its own (light) background: the hint takes the muted text colour, not the title bar's
+                cx.label("Search (Alt+Q)", Rect::new(sr.x + 8.0 * s, sr.y, sr.w - 30.0 * s, sr.h), 12.0, t.muted, false, Align::Left);
             }
             cx.icon_colored("search", Rect::new(sr.right() - 22.0 * s, sr.cy() - 7.0 * s, 14.0 * s, 14.0 * s), fg.with_alpha(190));
             self.hits.push((TitleHit::Search, sr));

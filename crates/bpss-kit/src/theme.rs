@@ -39,6 +39,13 @@ pub struct Theme {
 impl Theme {
     /// Where the title bar ends: the app colour warmed toward sunlight (Solarpunk Dream), or the
     /// app colour itself in dark mode.
+    /// The light ribbon's sun-wash (Solarpunk Dream): gold at the left, pale cream, then a pale
+    /// wash of the app's colour at the right. None in dark mode (a flat ribbon).
+    pub fn ribbon_wash(&self) -> Option<[(f32, Color); 3]> {
+        (!self.dark).then(|| [(0.0, Color::hex(0xF6E3A8)), (0.55, Color::hex(0xEEF0CF)),
+                              (1.0, self.app.mix(Color::WHITE, 0.84))])
+    }
+
     pub fn app_end(&self) -> Color {
         if self.dark { self.app } else { self.app.mix(Color::hex(0xF2B950), 0.55) }
     }

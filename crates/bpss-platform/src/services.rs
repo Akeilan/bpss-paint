@@ -146,6 +146,30 @@ pub fn data_dirs(app: &str) -> Vec<PathBuf> {
     v
 }
 
+/// The share folders of the installed BPSS apps (/usr/share/bpss-*), after any named by a
+/// BPSS..._SHARE setting (a test's or a source tree's), for files the apps share such as the
+/// backdrop picture.
+pub fn suite_share_dirs() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::env::vars_os()
+        .filter(|(k, _)| {
+            let k = k.to_string_lossy();
+            k.starts_with("BPSS") && k.ends_with("SHARE")
+        })
+        .map(|(_, d)| PathBuf::from(d))
+        .collect();
+    if let Ok(rd) = std::fs::read_dir("/usr/share") {
+        let mut more: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("bpss"))
+            .map(|e| e.path())
+            .collect();
+        more.sort();
+        v.extend(more);
+    }
+    v.retain(|d| d.is_dir());
+    v
+}
+
 /// A folder for this process's temporary files.
 /// Where the program was started. Used to make a bare file name absolute.
 pub fn cwd() -> Option<PathBuf> {

@@ -16,6 +16,19 @@ pub mod services;
 pub mod sys;
 
 pub use backend::run;
+
+static GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the window can show the desktop through it, blurred: an X11 desktop whose window
+/// manager composites and blurs (Orrery does, through _KDE_NET_WM_BLUR_BEHIND_REGION). Known
+/// once the window is open; false before, in tests, and on Wayland.
+pub fn glass_capable() -> bool {
+    GLASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_glass_capable(on: bool) {
+    GLASS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 pub use services::*;
 
 /// Physical-pixel window events, already turned into the suite's own vocabulary.
@@ -167,6 +180,9 @@ pub trait Host {
     }
     /// Time since the app started (tests may run on a virtual clock).
     fn now(&self) -> Duration;
+    /// Glass on or off: see-through where the app paints see-through pixels, with the desktop
+    /// behind blurred by the window manager. Does nothing where `glass_capable` is false.
+    fn set_blur(&mut self, _on: bool) {}
 }
 
 /// An app run by the platform layer.

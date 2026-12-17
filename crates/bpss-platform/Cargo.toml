@@ -16,3 +16,4 @@ audio = ["dep:cpal"]
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 smithay-clipboard = "0.7.3"
+x11rb = "0.13"

@@ -4977,6 +4977,8 @@ impl bpss_kit::platform::App for DrawApp {
     fn paint(&mut self, pixels: &mut [u8], w: u32, h: u32, host: &mut dyn Host) {
         self.now = host.now();
         self.paint_into(pixels, w, h);
+        // glass: see-through round the picture, the desktop behind it blurred
+        host.set_blur(self.backdrop.wants_blur());
     }
     fn next_tick(&self) -> Option<Duration> {
         if self.test.is_some() || self.clip.is_some() {
