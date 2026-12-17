@@ -1,6 +1,7 @@
 //! Suite toolkit (X3-14): the shared look and controls of every suite app, drawn with its own
 //! software renderer on top of the platform layer.
 
+pub mod backdrop;
 pub mod chrome;
 pub mod files;
 pub mod fonts;

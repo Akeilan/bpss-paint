@@ -1,10 +1,10 @@
 Package: bpss-paint
-Version: 1.16.0
+Version: 1.17.0
 Section: graphics
 Priority: optional
 Architecture: amd64
 Installed-Size: 20000
-Depends: libc6 (>= 2.35), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, bpss-fonts
+Depends: libc6 (>= 2.39), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, bpss-fonts
 Recommends: cups-client, xdg-utils, fonts-dejavu-core, wl-clipboard, xclip, sane-utils, ffmpeg
 Conflicts: folio-draw
 Replaces: folio-draw

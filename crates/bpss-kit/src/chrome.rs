@@ -82,7 +82,7 @@ impl TitleBar {
         self.hits.clear();
         let s = cx.s;
         let t = cx.theme.clone();
-        gfx::fill_rect(cx.pm, r, t.app);
+        gfx::fill_hgradient(cx.pm, r, t.app, 0.45, t.app_end());
         let fg = t.app_text;
         let ai = self.app_icon.clone();
         cx.icon_colored(&ai, Rect::new(r.x + 10.0 * s, r.y + (r.h - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s), fg);

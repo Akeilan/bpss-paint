@@ -1,4 +1,5 @@
 //! Light and dark colours shared by every suite app; the app colour goes on the title bar.
+//! The light ones are Solarpunk Dream: warm cream chrome, the title bar warming toward sunlight.
 
 use crate::gfx::Color;
 
@@ -36,6 +37,12 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Where the title bar ends: the app colour warmed toward sunlight (Solarpunk Dream), or the
+    /// app colour itself in dark mode.
+    pub fn app_end(&self) -> Color {
+        if self.dark { self.app } else { self.app.mix(Color::hex(0xF2B950), 0.55) }
+    }
+
     pub fn new(dark: bool, app: Color, accent: Color) -> Theme {
         if dark {
             Theme {
@@ -65,16 +72,16 @@ impl Theme {
                 app,
                 app_text: app.contrast_text(),
                 accent,
-                window: Color::hex(0xF3F3F3),
-                ribbon: Color::hex(0xFAFAFA),
-                tabs: Color::hex(0xF3F3F3),
-                panel: Color::hex(0xF7F7F7),
+                window: Color::hex(0xF4EEDC),
+                ribbon: Color::hex(0xF7F2E4),
+                tabs: Color::hex(0xF4EEDC),
+                panel: Color::hex(0xF9F5EA),
                 canvas: Color::hex(0xE6E6E6),
                 text: Color::hex(0x1E1E1E),
-                muted: Color::hex(0x666666),
-                border: Color::hex(0xD6D6D6),
-                hover: Color::hex(0xE8E8E8),
-                pressed: Color::hex(0xD8D8D8),
+                muted: Color::hex(0x6B6149),
+                border: Color::hex(0xDCD1AD),
+                hover: Color::hex(0xEBE4CD),
+                pressed: Color::hex(0xDDD3B4),
                 checked: accent.with_alpha(70),
                 popup: Color::WHITE,
                 field: Color::WHITE,
