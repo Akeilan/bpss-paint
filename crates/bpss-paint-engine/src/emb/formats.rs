@@ -847,7 +847,7 @@ pub fn read(data: &[u8]) -> Result<Plan, String> {
         return read_pec(data, 8, None);
     }
     if data.starts_with(b"#PES") {
-        let ver: u32 = std::str::from_utf8(&data[4..8]).ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let ver: u32 = data.get(4..8).and_then(|v| std::str::from_utf8(v).ok()).and_then(|v| v.parse().ok()).unwrap_or(1);
         let mut r = R { b: data, i: 8 };
         let pec_at = r.u32().ok_or("PES: short file")? as usize;
         let chart = if ver == 60 || (50..=56).contains(&ver) { pes_threads(&mut r, if ver == 60 { 6 } else { 5 }) } else { None };

@@ -8,6 +8,10 @@ use crate::deflate;
 use crate::png::Image;
 
 const MAX_PIXELS: usize = 100_000_000;
+/// The longest side a tile may have.
+const MAX_TILE_SIDE: usize = 32768;
+/// All the pages of one file together: the pages after this many pixels are left out.
+const MAX_TOTAL_PIXELS: usize = 4 * MAX_PIXELS;
 
 pub fn is_tiff(d: &[u8]) -> bool {
     d.len() >= 8 && (&d[..4] == b"II*\0" || &d[..4] == b"MM\0*")
@@ -205,6 +209,7 @@ pub fn decode_pages(d: &[u8]) -> Result<(Vec<Image>, bool), String> {
     let mut ifd = r.u32(4).ok_or("TIFF: truncated")? as usize;
     let mut pages = vec![];
     let mut damaged = false;
+    let mut total = 0usize;
     let mut seen = std::collections::HashSet::new();
     while ifd != 0 && pages.len() < 1000 && seen.insert(ifd) {
         let Some(n) = r.u16(ifd) else { break };
@@ -213,6 +218,12 @@ pub fn decode_pages(d: &[u8]) -> Result<(Vec<Image>, bool), String> {
         if !thumb {
             match page(&r, ifd) {
                 Ok((img, bad)) => {
+                    total += img.w * img.h;
+                    if !pages.is_empty() && total > MAX_TOTAL_PIXELS {
+                        // too many pixels in all to hold at once: say the rest wasn't read
+                        damaged = true;
+                        break;
+                    }
                     damaged |= bad;
                     pages.push(img);
                 }
@@ -292,6 +303,11 @@ fn page(r: &R, ifd: usize) -> Result<(Image, bool), String> {
     };
     if cw == 0 || ch == 0 {
         return Err("TIFF: bad tile size".into());
+    }
+    // a tile is decoded whole before the part inside the picture is used: one far bigger than the
+    // picture (or than any picture Paint opens) is damage, and would need gigabytes
+    if tiled && (cw > MAX_TILE_SIDE || ch > MAX_TILE_SIDE || cw * ch > (w * h).max(1 << 20) * 4) {
+        return Err(format!("TIFF: tiles of {cw} × {ch} pixels are too large"));
     }
     let offs = tags.get(&if tiled { 324 } else { 273 }).cloned().ok_or("TIFF: no image data")?;
     let counts = tags.get(&if tiled { 325 } else { 279 }).cloned().unwrap_or_default();

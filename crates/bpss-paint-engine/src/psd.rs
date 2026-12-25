@@ -10,6 +10,16 @@ use bpss_math::Det;
 use crate::deflate::zlib_decompress_sized;
 use crate::doc::*;
 
+/// All the layers of one document together, as Paint holds them (a whole-canvas RGBA copy each).
+/// A file that would need more is refused rather than left to run the computer out of memory.
+pub const MAX_LAYER_BYTES: usize = 8 << 30;
+/// Photoshop's own limit on the channels of a document.
+const MAX_CHANNELS: usize = 56;
+/// Run-length rows expand at most 128 bytes for every 2 read; a row needing more is damage.
+const RLE_MAX_GROWTH: usize = 64;
+/// Deflate expands at most about 1032 times.
+const ZIP_MAX_GROWTH: usize = 1032;
+
 pub fn is_psd(data: &[u8]) -> bool {
     data.len() >= 26 && &data[..4] == b"8BPS" && matches!(be16(data, 4), 1 | 2)
 }
@@ -82,9 +92,18 @@ fn decode_channel(r: &mut R, comp: u16, w: usize, h: usize, depth: usize, counts
     let raw: Vec<u8> = match comp {
         0 => r.bytes(row_bytes * h)?.to_vec(),
         1 => {
+            let counts = counts.ok_or("Photoshop file: run-length data without row lengths")?;
+            if counts.len() < h {
+                return Err("Photoshop file: damaged row lengths".into());
+            }
+            // each row's length bounds what it can hold: a row claiming more is damage, and
+            // keeps the memory needed in proportion to the file
+            if counts[..h].iter().any(|&n| row_bytes > n.saturating_mul(RLE_MAX_GROWTH) + 128) {
+                return Err("Photoshop file: damaged run-length data".into());
+            }
             let mut out = Vec::with_capacity(row_bytes * h);
             for y in 0..h {
-                let n = counts.map(|c| c[y]).unwrap_or(0);
+                let n = counts[y];
                 let src = r.bytes(n)?;
                 let start = out.len();
                 packbits(src, &mut out, row_bytes);
@@ -95,6 +114,9 @@ fn decode_channel(r: &mut R, comp: u16, w: usize, h: usize, depth: usize, counts
         2 | 3 => {
             let n = counts.and_then(|c| c.first().copied()).unwrap_or(0);
             let src = r.bytes(n)?;
+            if row_bytes * h > src.len().saturating_mul(ZIP_MAX_GROWTH) + 1024 {
+                return Err("Photoshop file: damaged compressed data".into());
+            }
             let mut v = zlib_decompress_sized(src, row_bytes * h).map_err(|e| format!("Photoshop file: {e}"))?;
             v.resize(row_bytes * h, 0);
             if comp == 3 {
@@ -273,6 +295,9 @@ pub fn load(data: &[u8]) -> Result<Doc, String> {
     if w == 0 || h == 0 || w > 32768 || h > 32768 {
         return Err("Photoshop file: the picture is too large (Paint opens up to 32,768 pixels a side)".into());
     }
+    if channels == 0 || channels > MAX_CHANNELS {
+        return Err("Photoshop file: damaged header (channel count)".into());
+    }
     if !matches!(depth, 1 | 8 | 16 | 32) {
         return Err("Photoshop file: unsupported bit depth".into());
     }
@@ -285,12 +310,12 @@ pub fn load(data: &[u8]) -> Result<Doc, String> {
     let ir = r.u32()? as usize;
     r.bytes(ir)?;
     let lm_len = r.len()?;
-    let lm_end = r.p + lm_len;
+    let lm_end = r.p.saturating_add(lm_len);
     let mut layers: Vec<(Rec, Vec<u8>)> = Vec::new();
     let mut merged_alpha_first = false;
     if lm_len > 0 {
         let li_len = r.len()?;
-        let li_end = r.p + li_len;
+        let li_end = r.p.saturating_add(li_len);
         if li_len > 0 {
             let count = r.u16()? as i16;
             merged_alpha_first = count < 0;
@@ -299,21 +324,33 @@ pub fn load(data: &[u8]) -> Result<Doc, String> {
             for _ in 0..count {
                 recs.push(read_record(&mut r)?);
             }
+            // every layer with pixels is held as a whole-canvas copy: refuse a file that needs
+            // more memory than that allows before any of it is taken
+            let held = recs.iter().filter(|rec| rec.pixels && span(rec.left, rec.right) > 0 && span(rec.top, rec.bottom) > 0).count();
+            if held.saturating_add(1).saturating_mul(w * h * 4) > MAX_LAYER_BYTES {
+                return Err(format!(
+                    "Photoshop file: {held} layers of {w} × {h} pixels need more memory than Paint allows ({} GB)",
+                    MAX_LAYER_BYTES >> 30
+                ));
+            }
             for rec in recs {
-                let lw = (rec.right - rec.left).max(0) as usize;
-                let lh = (rec.bottom - rec.top).max(0) as usize;
+                let lw = span(rec.left, rec.right);
+                let lh = span(rec.top, rec.bottom);
+                if lw > MAX_SIDE || lh > MAX_SIDE {
+                    return Err("Photoshop file: a layer is larger than Paint opens (32,768 pixels a side)".into());
+                }
                 let mut chans: Vec<(i16, Vec<u8>)> = Vec::new();
                 for &(id, len) in &rec.chans {
-                    let end = r.p + len;
+                    let end = r.p.saturating_add(len);
                     let (cw, chh) = if id == -2 {
-                        rec.mask.map_or((0, 0), |m| ((m.3 - m.1).max(0) as usize, (m.2 - m.0).max(0) as usize))
+                        rec.mask.map_or((0, 0), |m| (span(m.1, m.3), span(m.0, m.2)))
                     } else {
                         (lw, lh)
                     };
-                    if len >= 2 && cw > 0 && chh > 0 {
+                    if len >= 2 && cw > 0 && chh > 0 && cw <= MAX_SIDE && chh <= MAX_SIDE {
                         let comp = r.u16()?;
                         let counts = if comp == 1 {
-                            let mut c = Vec::with_capacity(chh);
+                            let mut c = Vec::with_capacity(chh.min(len / 2));
                             for _ in 0..chh {
                                 c.push(if big { r.u32()? as usize } else { r.u16()? as usize });
                             }
@@ -349,8 +386,8 @@ pub fn load(data: &[u8]) -> Result<Doc, String> {
                             if let (Some(m), Some(mk)) = (rec.mask, mask) {
                                 if !m.5 {
                                     let (mx, my) = (dx - m.1 as i64, dy - m.0 as i64);
-                                    let mw = (m.3 - m.1) as i64;
-                                    let mh = (m.2 - m.0) as i64;
+                                    let mw = span(m.1, m.3) as i64;
+                                    let mh = span(m.0, m.2) as i64;
                                     let mv = if mx >= 0 && my >= 0 && mx < mw && my < mh { mk[(my * mw + mx) as usize] } else { m.4 };
                                     a = a * mv as u32 / 255;
                                 }
@@ -422,7 +459,7 @@ pub fn load(data: &[u8]) -> Result<Doc, String> {
         let n = head.channels.max(1);
         let counts = match comp {
             1 => {
-                let mut c = Vec::with_capacity(n * h);
+                let mut c = Vec::with_capacity((n * h).min(data.len() / 2));
                 for _ in 0..n * h {
                     c.push(if big { r.u32()? as usize } else { r.u16()? as usize });
                 }
@@ -446,6 +483,11 @@ pub fn load(data: &[u8]) -> Result<Doc, String> {
     }
     doc.active = doc.layers.len() - 1;
     Ok(doc)
+}
+
+/// The pixels between two edges of a layer rectangle (none when they're the wrong way round).
+fn span(lo: i32, hi: i32) -> usize {
+    (hi as i64 - lo as i64).max(0) as usize
 }
 
 /// How many layers were added since the innermost open group, closing that group.
@@ -494,7 +536,7 @@ fn read_record(r: &mut R) -> Result<Rec, String> {
     let flags = r.u8()?;
     r.u8()?;
     let extra = r.u32()? as usize;
-    let end = r.p + extra;
+    let end = r.p.saturating_add(extra);
     // layer mask
     let ml = r.u32()? as usize;
     let mstart = r.p;
@@ -508,7 +550,7 @@ fn read_record(r: &mut R) -> Result<Rec, String> {
         let mf = r.u8()?;
         mask = Some((mt, mlft, mb, mr, def, mf & 2 != 0));
     }
-    r.p = mstart + ml;
+    r.p = mstart.saturating_add(ml);
     let br = r.u32()? as usize;
     r.bytes(br)?;
     let nl = r.u8()? as usize;
@@ -541,7 +583,7 @@ fn read_record(r: &mut R) -> Result<Rec, String> {
             | b"post" | b"vibA" | b"expA" | b"phfl" | b"clrL" | b"SoCo" | b"GdFl" | b"PtFl" | b"blwh" => pixels = false,
             _ => {}
         }
-        r.p = st + len;
+        r.p = st.saturating_add(len);
     }
     r.p = end;
     Ok(Rec {

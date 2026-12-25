@@ -100,6 +100,8 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return 0;
         }
+        // no JPEG field is wider than 16 bits; a damaged code asking for more gets 16
+        let n = n.min(16);
         self.fill();
         let v = self.buf >> (32 - n);
         self.buf <<= n;
@@ -115,6 +117,7 @@ impl<'a> BitReader<'a> {
         if s == 0 {
             return 0;
         }
+        let s = s.min(16);
         let v = self.get(s) as i32;
         if v < (1 << (s - 1)) {
             v - (1 << s) + 1
@@ -305,7 +308,12 @@ pub fn decode(d: &[u8]) -> Result<Image, String> {
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 return Err("JPEG: lossless and arithmetic-coded JPEGs are not supported".into());
             }
-            0xDD => restart = be16(s, 0),
+            0xDD => {
+                if s.len() < 2 {
+                    return Err("JPEG: bad restart interval".into());
+                }
+                restart = be16(s, 0)
+            }
             0xE0 => {
                 if s.starts_with(b"JFIF\0") {
                     jfif = true;
@@ -325,7 +333,10 @@ pub fn decode(d: &[u8]) -> Result<Image, String> {
                 if !frame_seen {
                     return Err("JPEG: scan before frame header".into());
                 }
-                let ns = s[0] as usize;
+                let ns = *s.first().ok_or("JPEG: bad scan header")? as usize;
+                if s.len() < 1 + ns * 2 + 3 {
+                    return Err("JPEG: bad scan header".into());
+                }
                 let mut scomp: Vec<usize> = Vec::new();
                 for i in 0..ns {
                     let cid = s[1 + i * 2];
