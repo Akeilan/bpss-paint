@@ -165,7 +165,7 @@ pub fn add(steps: &mut Vec<(String, Step)>, dir: &Path) {
         // as if a Draw that is gone had left it
         let gone = dir.join("999999999.ora");
         std::fs::copy(&mine, &gone).map_err(|e| e.to_string())?;
-        std::fs::write(gone.with_extension("txt"), "/home/someone/Pictures/cat.png").map_err(|e| e.to_string())?;
+        std::fs::write(gone.with_extension("txt"), "/srv/someone/Pictures/cat.png").map_err(|e| e.to_string())?;
         // saving clears this Draw's own copy
         let p = services::temp_dir().join(format!("bpss-b10-rec-{}.png", services::process_id()));
         check(app.save_to(&p), "didn't save")?;

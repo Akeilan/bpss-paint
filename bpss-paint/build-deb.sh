@@ -9,13 +9,20 @@ CARGOV="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/Cargo.toml" | head -1)"
 [ "$VERSION" = "$CARGOV" ] || { echo "version mismatch: control $VERSION, Cargo $CARGOV"; exit 1; }
 OUT="${1:-$HERE}"
 J=/srv/jammy
+# The published binary must not carry the build machine's paths (home folder, user name, the
+# cargo registry): panic messages and debug info name source files, so map them to neutral
+# prefixes. When several prefixes match rustc uses the last one, so the general home folder
+# comes first and the more specific registry and workspace after it.
+remap() {  # remap HOME CARGO_HOME WORKSPACE
+  echo "--remap-path-prefix=$1=/~ --remap-path-prefix=$2/registry=/cargo/registry --remap-path-prefix=$2/git=/cargo/git --remap-path-prefix=$3=/build"
+}
 if [ -d "$J" ]; then
   for d in /root/.cargo /root/.rustup "$WS"; do mkdir -p "$J$d"; mountpoint -q "$J$d" || mount --bind "$d" "$J$d"; done
-  chroot $J bash -c "export PATH=/root/.cargo/bin:\$PATH CARGO_TARGET_DIR=/tmp/draw-target; cd $WS && cargo build --release -q -p bpss-paint"
+  chroot $J bash -c "export PATH=/root/.cargo/bin:\$PATH CARGO_TARGET_DIR=/tmp/draw-target RUSTFLAGS='$(remap /root /root/.cargo "$WS")'; cd $WS && cargo build --release -q -p bpss-paint"
   BIN=$J/tmp/draw-target/release/bpss-paint
 else
   # no 22.04 build root: build here, for this system and newer (BPSS is built for 24.04 since 1.17)
-  (cd "$WS" && cargo build --release -q -p bpss-paint)
+  (cd "$WS" && RUSTFLAGS="${RUSTFLAGS:-} $(remap "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$WS")" cargo build --release -q -p bpss-paint)
   BIN="${CARGO_TARGET_DIR:-$WS/target}/release/bpss-paint"
 fi
 STAGE="$(mktemp -d)"
@@ -34,5 +41,7 @@ cp "$HERE/packaging/DEBIAN/"* "$STAGE/DEBIAN/"
 chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/postrm"
 SIZE="$(du -sk "$STAGE" | cut -f1)"
 sed -i "s/^Installed-Size: .*/Installed-Size: $SIZE/" "$STAGE/DEBIAN/control"
+# refuse to package a binary that still names a home folder
+if strings "$BIN" | grep -q '/home/\|/root/\.'; then echo "the binary still carries build paths:"; strings "$BIN" | grep '/home/\|/root/\.' | head -5; exit 1; fi
 dpkg-deb --root-owner-group --build -Zxz "$STAGE" "$OUT/bpss-paint_${VERSION}_amd64.deb"
 echo "Built $OUT/bpss-paint_${VERSION}_amd64.deb"
