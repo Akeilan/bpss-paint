@@ -15,7 +15,7 @@ impl Icons {
     pub fn new() -> Icons {
         let mut i = Icons { sources: HashMap::new(), cache: HashMap::new() };
         for (name, body) in KIT_ICONS {
-            i.add(name, &format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='24' height='24' fill='none' stroke='currentColor' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'>{body}</svg>"));
+            i.add(name, &format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='24' height='24' fill='none' stroke='currentColor' stroke-width='1.7' stroke-linecap='square' stroke-linejoin='miter'>{body}</svg>"));
         }
         i
     }
