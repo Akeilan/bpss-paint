@@ -3,12 +3,20 @@
 # rules, the window test on X and without a display and the command line from source, the .deb,
 # then the installed package on 22.04, 22.04 without LibreOffice and 24.04, and a Wayland pass
 # on 24.04.   XD=<X display> tools/release-draw.sh
+# Everything is found from this checkout: SUITE = the suite checkout (default next to this one),
+# OUT = where the debs go (default ../build), OLD_DEBS = the folder holding the last folio-draw and
+# folio-fonts debs (default OUT), LOCK = the dpkg lock shared with the suite's scripts. The test
+# machines (MACHINES, chroots) need root and must exist.
 set -u
-R=/home/claude/bpss-paint
+R=$(cd "$(dirname "$0")/.." && pwd)
+SUITE=${SUITE:-$(dirname "$R")/suite}
+OUT=${OUT:-$(dirname "$R")/build}; mkdir -p "$OUT"
+OLD_DEBS=${OLD_DEBS:-$OUT}
+LOCK=${LOCK:-${TMPDIR:-/tmp}/bpss-dpkg.lock}
 XD=${XD:-99}
 V=$(sed -n 's/^Version: //p' $R/bpss-paint/packaging/DEBIAN/control)
 PIC=$R/crates/bpss-paint-engine/tests/data/bands.png
-/home/claude/mounts.sh >/dev/null 2>&1
+"$SUITE/tools/mounts.sh" >/dev/null 2>&1
 pgrep -x Xvfb -a | grep -q ":$XD " || { rm -f /tmp/.X$XD-lock /tmp/.X11-unix/X$XD; setsid -f Xvfb :$XD -screen 0 1600x1000x24 -nolisten tcp </dev/null >/dev/null 2>&1; sleep 1; }
 if [ -z "${INSTALLED_ONLY:-}" ]; then
   echo "== portability rules (X3-12)"
@@ -26,15 +34,15 @@ if [ -z "${INSTALLED_ONLY:-}" ]; then
 fi
 echo "== debs"
 FV=$(sed -n 's/^Version: //p' $R/packaging-fonts/DEBIAN/control)
-sh $R/build-fonts-deb.sh /home/claude/out && ls -la /home/claude/out/bpss-fonts_${FV}_all.deb
-sh $R/bpss-paint/build-deb.sh /home/claude/out && ls -la /home/claude/out/bpss-paint_${V}_amd64.deb
+sh $R/build-fonts-deb.sh "$OUT" && ls -la "$OUT"/bpss-fonts_${FV}_all.deb
+sh $R/bpss-paint/build-deb.sh "$OUT" && ls -la "$OUT"/bpss-paint_${V}_amd64.deb
 for m in ${MACHINES:-/srv/jammy /srv/nolo /srv/noble}; do
   echo "== installed in $m"
-  cp /home/claude/out/bpss-paint_${V}_amd64.deb /home/claude/out/bpss-fonts_${FV}_all.deb $m/tmp/
-  cp /home/claude/suite-debs/folio-draw_1.15.1_amd64.deb /home/claude/suite-debs/folio-fonts_1.0.0-1_all.deb $m/tmp/
+  cp "$OUT"/bpss-paint_${V}_amd64.deb "$OUT"/bpss-fonts_${FV}_all.deb $m/tmp/
+  cp "$OLD_DEBS"/folio-draw_1.15.1_amd64.deb "$OLD_DEBS"/folio-fonts_1.0.0-1_all.deb $m/tmp/
   cp $PIC $m/tmp/bands.png
   # over the last release under the old names (which these replace), then a clean install
-  flock /home/claude/.dpkg.lock chroot $m bash -c "export DEBIAN_FRONTEND=noninteractive
+  flock "$LOCK" chroot $m bash -c "export DEBIAN_FRONTEND=noninteractive
     dpkg -r bpss folio-studio >/dev/null 2>&1; dpkg -r bpss-paint bpss-fonts folio-draw folio-fonts >/dev/null 2>&1
     apt-get install -y -q /tmp/folio-fonts_1.0.0-1_all.deb /tmp/folio-draw_1.15.1_amd64.deb >/tmp/draw-old.log 2>&1 || tail -3 /tmp/draw-old.log
     echo \"before: \$(dpkg-query -W -f='\${Package} \${Version} ' folio-draw folio-fonts 2>/dev/null)\"
@@ -53,6 +61,6 @@ for m in ${MACHINES:-/srv/jammy /srv/nolo /srv/noble}; do
     update-desktop-database /usr/share/applications 2>/dev/null; grep -q 'image/png=.*org.bpss.Paint.desktop' /usr/share/applications/mimeinfo.cache && echo 'MIME handler registered: ok' || echo 'FAIL no MIME handler'; rm -rf \$T"
 done
 echo "== Wayland (Weston) on 24.04"
-cp /home/claude/bpss-suite/tests/wl.sh /srv/noble/tmp/wl.sh
+cp "$SUITE/tests/wl.sh" /srv/noble/tmp/wl.sh
 chroot /srv/noble bash -c "rm -rf /tmp/draw-wl; DISPLAY=:$XD timeout 400 /tmp/wl.sh bpss-paint --ui-test /tmp/draw-wl 2>&1 | grep -E '^FAIL|passed'"
 exit 0
