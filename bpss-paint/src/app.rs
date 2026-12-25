@@ -259,6 +259,9 @@ pub struct DrawApp {
     pub left: Option<crate::recovery::Left>,
     /// The name a recovered picture had, shown until it is saved.
     recovered_name: Option<String>,
+    /// The left-behind copy the open picture was recovered from: kept on disk until the picture
+    /// is saved, this Paint writes its own copy, or the user lets the picture go.
+    recovering: Option<crate::recovery::Left>,
     stitch_cache: Option<(u64, Vec<([u8; 3], Vec<(f32, f32)>)>)>,
     pub export_ext: String,
     /// The selected embroidery object: (layer, object id).
@@ -383,6 +386,7 @@ impl DrawApp {
             recovery_written: false,
             left: None,
             recovered_name: None,
+            recovering: None,
             stitch_cache: None,
             export_ext: "pes".into(),
             emb_sel: None,
@@ -584,11 +588,21 @@ impl DrawApp {
                     let from = self.path.clone();
                     if crate::recovery::write(&mut self.doc, from.as_deref()).is_ok() {
                         self.recovery_written = true;
+                        // this Paint's own copy now holds the recovered picture
+                        self.forget_recovered_copy();
                     }
                     self.recovery_due = Some(self.now + crate::recovery::EVERY);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Throw away the left-behind copy the picture was recovered from, once it is no longer
+    /// the only place the picture is kept (or the user chose to let it go).
+    fn forget_recovered_copy(&mut self) {
+        if let Some(l) = self.recovering.take() {
+            crate::recovery::discard(&l);
         }
     }
 
@@ -3680,7 +3694,9 @@ impl DrawApp {
                             self.saved_changes = self.doc.changes.wrapping_add(1);
                             let n = Path::new(&l.from).file_name().map(|n| n.to_string_lossy().to_string());
                             self.recovered_name = Some(n.unwrap_or_else(|| "Untitled".into()));
-                            crate::recovery::discard(&l);
+                            // kept until the picture is saved: if Paint stops again before
+                            // that, the copy is offered again
+                            self.recovering = Some(l);
                             self.flash("This is the recovered copy. Save it to keep it.");
                         }
                         Err(e) => self.dialog = Some(Dialog::new("info", "Can't open the copy").note(&e).button("ok", "Close")),
@@ -3809,6 +3825,7 @@ impl DrawApp {
                 self.settings.add_recent(p);
                 self.saved_changes = self.doc.changes;
                 crate::recovery::clear();
+                self.forget_recovered_copy();
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let what = match fmt {
                     Format::GifAnimation | Format::WebpAnimation => format!("Saved {name} as an animation of {} frames.", self.doc.layers.len()),
@@ -3889,15 +3906,24 @@ impl DrawApp {
         let Some(a) = self.after.take() else { return };
         match a {
             After::Close => {
+                // saved, or the user chose not to: either way the copy has done its job
                 crate::recovery::clear();
+                self.forget_recovered_copy();
                 self.remember();
                 host.close();
                 self.exit = true;
             }
-            After::New => self.replace(Doc::new(1152, 648, [255, 255, 255, 255]), None),
-            After::NewTransparent => self.replace(Doc::new(1152, 648, [0, 0, 0, 0]), None),
+            After::New => {
+                self.replace(Doc::new(1152, 648, [255, 255, 255, 255]), None);
+                self.forget_recovered_copy();
+            }
+            After::NewTransparent => {
+                self.replace(Doc::new(1152, 648, [0, 0, 0, 0]), None);
+                self.forget_recovered_copy();
+            }
             After::NewEmb(hoop) => {
                 self.replace(crate::emb::new_doc(hoop), None);
+                self.forget_recovered_copy();
                 self.ribbon.select_tab("embroidery");
             }
             After::Open(p) => match Self::load(&p) {
@@ -3905,6 +3931,7 @@ impl DrawApp {
                     self.settings.add_recent(&p);
                     self.settings.save();
                     self.replace(d, Some(p));
+                    self.forget_recovered_copy();
                     self.back = None;
                     self.layout();
                     self.fit();

@@ -178,10 +178,16 @@ pub fn add(steps: &mut Vec<(String, Step)>, dir: &Path) {
         key(app, h, r, Key::Enter, Mods::NONE);
         check(app.doc.w == 200 && app.dirty(), "the copy didn't open as unsaved work")?;
         check(app.doc_name() == "cat.png (recovered)", &format!("named {:?}", app.doc_name()))?;
-        check(!gone.exists(), "the old copy is still offered")?;
+        // SR-62: the copy stays until the recovered picture is saved
+        check(gone.exists(), "the copy was thrown away as soon as it was opened")?;
+        let p2 = services::temp_dir().join(format!("bpss-b10-rec2-{}.png", services::process_id()));
+        check(app.save_to(&p2), "didn't save the recovered picture")?;
+        check(!gone.exists(), "the old copy is still offered after saving")?;
+        check(!gone.with_extension("txt").exists(), "the old copy's name stayed after saving")?;
         app.saved_for_test();
         h.redraw();
         let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&p2);
         Ok(())
     });
 
