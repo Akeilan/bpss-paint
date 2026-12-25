@@ -1,6 +1,6 @@
 [package]
 name = "bpss-paint"
-version = "1.18.2"
+version = "1.18.3"
 edition = "2021"
 description = "Paint on the portable base (D3-06): the Rust port of the drawing app"
 license.workspace = true
