@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Paint
+Name=BPSS Paint
 GenericName=Drawing Program
 Comment=Part of the Basic Productivity Software Suite
 Exec=bpss-paint %F
