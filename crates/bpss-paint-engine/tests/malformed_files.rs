@@ -220,3 +220,150 @@ fn photoshop_layers_have_a_limit() {
     let e = psd::load(&d).map(|_| ()).unwrap_err();
     assert!(e.contains("more memory"), "{e}");
 }
+
+fn crafted_zip(entries: &[(&str, &[u8], u16, Option<u32>, Option<&str>)]) -> Vec<u8> {
+    use bpss_paint_engine::deflate::{crc32, deflate};
+    let mut buf = Vec::new();
+    let mut cds = Vec::new();
+    for &(name, raw, method, fake_u, local_name_override) in entries {
+        let body = if method == 8 { deflate(raw, 6) } else { raw.to_vec() };
+        let crc = crc32(raw);
+        let usize_ = fake_u.unwrap_or(raw.len() as u32);
+        let lname = local_name_override.unwrap_or(name).as_bytes();
+        let cname = name.as_bytes();
+        let off = buf.len() as u32;
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&method.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0x0021u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&usize_.to_le_bytes());
+        buf.extend_from_slice(&(lname.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(lname);
+        buf.extend_from_slice(&body);
+        cds.push((cname.to_vec(), method, crc, body.len() as u32, usize_, off));
+    }
+    let cd_start = buf.len() as u32;
+    for (cname, method, crc, csize, usize_, off) in &cds {
+        buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&method.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0x0021u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&csize.to_le_bytes());
+        buf.extend_from_slice(&usize_.to_le_bytes());
+        buf.extend_from_slice(&(cname.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&[0; 12]);
+        buf.extend_from_slice(&off.to_le_bytes());
+        buf.extend_from_slice(cname);
+    }
+    let cd_size = buf.len() as u32 - cd_start;
+    let n = cds.len() as u16;
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&[0; 4]);
+    buf.extend_from_slice(&n.to_le_bytes());
+    buf.extend_from_slice(&n.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_start.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+#[test]
+fn hostile_archives_and_oom_headers_are_refused() {
+    use bpss_paint_engine::{deflate, gif, ora};
+
+    // ORA with fake 4 GiB uncompressed size hint
+    let z = crafted_zip(&[("stack.xml", b"<image w='1' h='1'><stack></stack></image>", 8, Some(0xFFFF_FFF0), None)]);
+    let e = ora::load(&z).map(|_| ()).unwrap_err();
+    assert!(e.contains("limit"), "{e}");
+
+    // ORA with 20 MiB deflated stack.xml bomb
+    let big = vec![0u8; 20 * 1024 * 1024];
+    let z = crafted_zip(&[("stack.xml", &big, 8, None, None)]);
+    let e = ora::load(&z).map(|_| ()).unwrap_err();
+    assert!(e.contains("limit"), "{e}");
+
+    // ORA with duplicate central-directory entry
+    let xml = b"<image w='1' h='1'><stack></stack></image>";
+    let z = crafted_zip(&[("stack.xml", xml, 0, None, None), ("stack.xml", xml, 0, None, None)]);
+    let e = ora::load(&z).map(|_| ()).unwrap_err();
+    assert!(e.contains("duplicate"), "{e}");
+
+    // ORA with mismatched local header name
+    let z = crafted_zip(&[("stack.xml", xml, 0, None, Some("FAKE.xml"))]);
+    let e = ora::load(&z).map(|_| ()).unwrap_err();
+    assert!(e.contains("mismatch"), "{e}");
+
+    // GIF with 1x1 logical screen and 65535x65535 frame descriptor
+    let mut g = b"GIF89a".to_vec();
+    g.extend_from_slice(&1u16.to_le_bytes());
+    g.extend_from_slice(&1u16.to_le_bytes());
+    g.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x2C]);
+    g.extend_from_slice(&0u16.to_le_bytes());
+    g.extend_from_slice(&0u16.to_le_bytes());
+    g.extend_from_slice(&65535u16.to_le_bytes());
+    g.extend_from_slice(&65535u16.to_le_bytes());
+    g.extend_from_slice(&[0, 2, 2, 0x44, 1, 0, 0x3B]);
+    assert!(gif::decode_frames(&g).is_err());
+
+    // PNG 32768x32768 16-bit RGBA with tiny IDAT (would hint 8.58 GiB)
+    let png_chunk = |out: &mut Vec<u8>, ty: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(ty);
+        out.extend_from_slice(body);
+        let mut c = deflate::crc32_update(0, ty);
+        c = deflate::crc32_update(c, body);
+        out.extend_from_slice(&c.to_be_bytes());
+    };
+    let mut p = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&32768u32.to_be_bytes());
+    ihdr.extend_from_slice(&32768u32.to_be_bytes());
+    ihdr.extend_from_slice(&[16, 6, 0, 0, 0]);
+    png_chunk(&mut p, b"IHDR", &ihdr);
+    png_chunk(&mut p, b"IDAT", &deflate::zlib_compress(&[0, 0], 6));
+    png_chunk(&mut p, b"IEND", &[]);
+    assert!(png::decode(&p).is_err());
+
+    // TIFF 10000x10000 with 20000x20000 tile, 8 spp, 16 bps (would allocate 1.6 GiB / 6.4 GiB)
+    let entries: [(u16, u16, u32); 10] = [
+        (256, 4, 10000),
+        (257, 4, 10000),
+        (258, 3, 16),
+        (259, 3, 5),
+        (262, 3, 2),
+        (277, 3, 8),
+        (322, 4, 20000),
+        (323, 4, 20000),
+        (324, 4, 8 + 2 + 10 * 12 + 4),
+        (325, 4, 4),
+    ];
+    let mut t = b"II*\0".to_vec();
+    t.extend_from_slice(&8u32.to_le_bytes());
+    t.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, ty, v) in entries {
+        t.extend_from_slice(&tag.to_le_bytes());
+        t.extend_from_slice(&ty.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&v.to_le_bytes());
+    }
+    t.extend_from_slice(&0u32.to_le_bytes());
+    t.extend_from_slice(&[0x80, 0, 1, 1]);
+    assert!(tiff::decode(&t).is_err());
+
+    // VP3 with negative block length must not overflow/panic
+    let mut vp3 = emb::formats2::write_vp3(&sample(), "neg");
+    // locate first block header [0, 5, 0] after the design header and flip its length to -1
+    if let Some(pos) = vp3.windows(3).position(|w| w == [0, 5, 0]) {
+        vp3[pos + 3..pos + 7].copy_from_slice(&(-1i32).to_be_bytes());
+    }
+    assert!(emb::formats::read(&vp3).is_err());
+}

@@ -11,7 +11,7 @@ pub fn is_gif(d: &[u8]) -> bool {
 }
 
 fn lzw_decode(data: &[u8], min_code: u8, max_out: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(max_out);
+    let mut out = Vec::with_capacity(max_out.min(16 << 20));
     if !(1..=11).contains(&min_code) {
         return out;
     }
@@ -108,6 +108,7 @@ pub struct Frames {
 }
 
 const MAX_FRAME_BYTES: usize = 1 << 30;
+const MAX_PIXELS: usize = 100_000_000;
 
 /// Decode every frame, applying GIF disposal so each frame is a complete picture.
 pub fn decode_frames(d: &[u8]) -> Result<Frames, String> {
@@ -143,7 +144,7 @@ pub fn decode_frames(d: &[u8]) -> Result<Frames, String> {
         }
     }
     let (w, h) = (sw.max(1), sh.max(1));
-    if w > 32768 || h > 32768 {
+    if w > 32768 || h > 32768 || w.checked_mul(h).map_or(true, |px| px > MAX_PIXELS || px * 4 > MAX_FRAME_BYTES) {
         return Err("GIF: image is too large".into());
     }
     let mut out = Frames { w, h, frames: Vec::new(), loop_count: None, truncated: false };
@@ -204,6 +205,9 @@ pub fn decode_frames(d: &[u8]) -> Result<Frames, String> {
                     pos = end;
                 }
                 pos += 1;
+                if iw > 32768 || ih > 32768 || iw.checked_mul(ih).map_or(true, |px| px > MAX_PIXELS) {
+                    return Err("GIF: frame is too large".into());
+                }
                 if (out.frames.len() + 1) * w * h * 4 > MAX_FRAME_BYTES {
                     out.truncated = true;
                     break;

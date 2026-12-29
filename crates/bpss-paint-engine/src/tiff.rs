@@ -12,6 +12,11 @@ const MAX_PIXELS: usize = 100_000_000;
 const MAX_TILE_SIDE: usize = 32768;
 /// All the pages of one file together: the pages after this many pixels are left out.
 const MAX_TOTAL_PIXELS: usize = 4 * MAX_PIXELS;
+/// Maximum uncompressed sample buffer for a single page (512 MiB).
+const MAX_SAMPLE_BYTES: usize = 512 << 20;
+/// Maximum uncompressed byte size for a single strip or tile (256 MiB).
+const MAX_TILE_BYTES: usize = 256 << 20;
+const MAX_PREALLOC: usize = 16 << 20;
 
 pub fn is_tiff(d: &[u8]) -> bool {
     d.len() >= 8 && (&d[..4] == b"II*\0" || &d[..4] == b"MM\0*")
@@ -69,7 +74,7 @@ fn values(r: &R, e: usize) -> Option<Vec<u32>> {
 // ------------------------------------------------------------------ decompression
 
 fn lzw_decode(src: &[u8], want: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(want);
+    let mut out = Vec::with_capacity(want.min(MAX_PREALLOC));
     // old-style (pre-6.0) LZW wrote codes least-significant bit first
     let lsb = src.len() >= 2 && src[0] == 0 && src[1] & 1 == 1;
     let mut table: Vec<(u32, u8, u16)> = Vec::with_capacity(4096); // (prefix, last byte, length)
@@ -166,7 +171,7 @@ fn lzw_decode(src: &[u8], want: usize) -> Vec<u8> {
 }
 
 fn packbits_decode(src: &[u8], want: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(want);
+    let mut out = Vec::with_capacity(want.min(MAX_PREALLOC));
     let mut i = 0;
     while i < src.len() && out.len() < want {
         let n = src[i] as i8;
@@ -306,7 +311,7 @@ fn page(r: &R, ifd: usize) -> Result<(Image, bool), String> {
     }
     // a tile is decoded whole before the part inside the picture is used: one far bigger than the
     // picture (or than any picture Paint opens) is damage, and would need gigabytes
-    if tiled && (cw > MAX_TILE_SIDE || ch > MAX_TILE_SIDE || cw * ch > (w * h).max(1 << 20) * 4) {
+    if tiled && (cw > MAX_TILE_SIDE || ch > MAX_TILE_SIDE || cw.checked_mul(ch).map_or(true, |a| a > (w * h).max(1 << 20) * 4)) {
         return Err(format!("TIFF: tiles of {cw} × {ch} pixels are too large"));
     }
     let offs = tags.get(&if tiled { 324 } else { 273 }).cloned().ok_or("TIFF: no image data")?;
@@ -316,9 +321,17 @@ fn page(r: &R, ifd: usize) -> Result<(Image, bool), String> {
     let per_plane = across * down;
     let planes = if planar { spp } else { 1 };
     let chunk_spp = if planar { 1 } else { spp };
-    let row_bytes = (cw * chunk_spp * bps + 7) / 8;
+    let row_bytes = cw.checked_mul(chunk_spp).and_then(|v| v.checked_mul(bps)).map(|v| (v + 7) / 8).ok_or("TIFF: tile too large")?;
+    let chunk_bytes = row_bytes.checked_mul(ch).ok_or("TIFF: tile too large")?;
+    if chunk_bytes > MAX_TILE_BYTES {
+        return Err(format!("TIFF: tiles of {cw} × {ch} pixels are too large"));
+    }
+    let sample_count = w.checked_mul(h).and_then(|v| v.checked_mul(spp)).ok_or("TIFF: picture too large")?;
+    if comp != 7 && sample_count.saturating_mul(2) > MAX_SAMPLE_BYTES {
+        return Err("TIFF: picture requires too much memory".into());
+    }
     // samples, widened to 16 bits, chunky
-    let mut s = vec![0u16; w * h * spp];
+    let mut s = if comp == 7 { Vec::new() } else { vec![0u16; sample_count] };
     let max = ((1u32 << bps) - 1) as u16;
     for pl in 0..planes {
         for cy in 0..down {
@@ -379,7 +392,7 @@ fn page(r: &R, ifd: usize) -> Result<(Image, bool), String> {
                     }
                     5 => lzw_decode(&src, want),
                     32773 => packbits_decode(&src, want),
-                    _ => deflate::zlib_decompress_sized(&src, want).or_else(|_| deflate::inflate_sized(&src, want)).unwrap_or_default(),
+                    _ => deflate::zlib_decompress_limited(&src, want, want).or_else(|_| deflate::inflate_limited(&src, want, want)).unwrap_or_default(),
                 };
                 if raw.len() < want && comp != 2 && comp != 3 && comp != 4 && comp != 1 {
                     damaged = true;

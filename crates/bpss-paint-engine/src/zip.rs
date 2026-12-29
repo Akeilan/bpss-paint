@@ -1,6 +1,11 @@
 //! Minimal from-scratch ZIP reader/writer (stored + deflate), enough for OpenRaster.
 
-use crate::deflate::{crc32, deflate, inflate_sized};
+use crate::deflate::{crc32, deflate, inflate_limited};
+use std::cell::Cell;
+use std::collections::HashSet;
+
+const MAX_PART: usize = 512 << 20;
+const MAX_TOTAL: usize = 1 << 30;
 
 struct CentralEntry {
     name: Vec<u8>,
@@ -97,6 +102,7 @@ impl ZipWriter {
 pub struct ZipReader<'a> {
     data: &'a [u8],
     entries: Vec<CentralEntry>,
+    total_read: Cell<usize>,
 }
 
 fn u16le(d: &[u8], i: usize) -> usize {
@@ -127,9 +133,14 @@ impl<'a> ZipReader<'a> {
         let e = eocd.ok_or("ZIP: end of central directory not found")?;
         let count = u16le(data, e + 10);
         let mut p = u32le(data, e + 16) as usize;
+        if count.saturating_mul(46) > data.len() {
+            return Err("ZIP: corrupt central directory".into());
+        }
         let mut entries = Vec::with_capacity(count);
+        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(count);
         for _ in 0..count {
-            if p + 46 > data.len() || u32le(data, p) != 0x0201_4b50 {
+            let hdr_end = p.checked_add(46).ok_or("ZIP: corrupt central directory")?;
+            if hdr_end > data.len() || u32le(data, p) != 0x0201_4b50 {
                 return Err("ZIP: corrupt central directory".into());
             }
             let method = u16le(data, p + 10) as u16;
@@ -140,14 +151,18 @@ impl<'a> ZipReader<'a> {
             let xl = u16le(data, p + 30);
             let cl = u16le(data, p + 32);
             let offset = u32le(data, p + 42);
-            if p + 46 + nl > data.len() {
+            let name_end = hdr_end.checked_add(nl).ok_or("ZIP: corrupt entry name")?;
+            if name_end > data.len() {
                 return Err("ZIP: corrupt entry name".into());
             }
-            let name = data[p + 46..p + 46 + nl].to_vec();
+            let name = data[hdr_end..name_end].to_vec();
+            if !seen.insert(name.clone()) {
+                return Err("ZIP: duplicate entry".into());
+            }
             entries.push(CentralEntry { name, crc, csize, usize_, method, offset });
-            p += 46 + nl + xl + cl;
+            p = name_end.checked_add(xl).and_then(|v| v.checked_add(cl)).ok_or("ZIP: corrupt central directory")?;
         }
-        Ok(ZipReader { data, entries })
+        Ok(ZipReader { data, entries, total_read: Cell::new(0) })
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -155,29 +170,59 @@ impl<'a> ZipReader<'a> {
     }
 
     pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.read_limited(name, MAX_PART)
+    }
+
+    pub fn read_limited(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         let e = self
             .entries
             .iter()
             .find(|e| e.name == name.as_bytes())
             .ok_or_else(|| format!("ZIP: entry '{name}' not found"))?;
         let lp = e.offset as usize;
-        if lp + 30 > self.data.len() || u32le(self.data, lp) != 0x0403_4b50 {
+        let lhdr_end = lp.checked_add(30).ok_or("ZIP: corrupt local header")?;
+        if lhdr_end > self.data.len() || u32le(self.data, lp) != 0x0403_4b50 {
             return Err("ZIP: corrupt local header".into());
         }
-        let start = lp + 30 + u16le(self.data, lp + 26) + u16le(self.data, lp + 28);
-        let end = start + e.csize as usize;
+        let lflags = u16le(self.data, lp + 6);
+        let lmethod = u16le(self.data, lp + 8) as u16;
+        let lcrc = u32le(self.data, lp + 14);
+        let lcsize = u32le(self.data, lp + 18);
+        let lusize = u32le(self.data, lp + 22);
+        let lnl = u16le(self.data, lp + 26);
+        let lxl = u16le(self.data, lp + 28);
+        let lname_end = lhdr_end.checked_add(lnl).ok_or("ZIP: corrupt local header")?;
+        let start = lname_end.checked_add(lxl).ok_or("ZIP: corrupt local header")?;
+        let end = start.checked_add(e.csize as usize).ok_or("ZIP: entry truncated")?;
         if end > self.data.len() {
             return Err("ZIP: entry truncated".into());
         }
+        if lmethod != e.method || &self.data[lhdr_end..lname_end] != e.name.as_slice() {
+            return Err(format!("ZIP: local header mismatch in '{name}'"));
+        }
+        if lflags & 0x0008 == 0 && (lcrc != e.crc || lcsize != e.csize || lusize != e.usize_) {
+            return Err(format!("ZIP: local header mismatch in '{name}'"));
+        }
+        let remaining = MAX_TOTAL.saturating_sub(self.total_read.get());
+        let cap = max_bytes.min(MAX_PART).min(remaining);
+        if (e.usize_ as usize) > cap {
+            return Err(format!("ZIP: entry '{name}' exceeds size limit"));
+        }
         let raw = &self.data[start..end];
         let out = match e.method {
-            0 => raw.to_vec(),
-            8 => inflate_sized(raw, e.usize_ as usize)?,
+            0 => {
+                if raw.len() > cap {
+                    return Err(format!("ZIP: entry '{name}' exceeds size limit"));
+                }
+                raw.to_vec()
+            }
+            8 => inflate_limited(raw, e.usize_ as usize, cap)?,
             m => return Err(format!("ZIP: unsupported compression method {m}")),
         };
         if crc32(&out) != e.crc {
             return Err(format!("ZIP: checksum mismatch in '{name}'"));
         }
+        self.total_read.set(self.total_read.get().saturating_add(out.len()));
         Ok(out)
     }
 }

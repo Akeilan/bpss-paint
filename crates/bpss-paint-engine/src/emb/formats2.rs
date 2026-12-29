@@ -601,8 +601,9 @@ struct Rd<'a> {
 }
 impl<'a> Rd<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let s = self.b.get(self.i..self.i + n)?;
-        self.i += n;
+        let end = self.i.checked_add(n)?;
+        let s = self.b.get(self.i..end)?;
+        self.i = end;
         Some(s)
     }
     fn be16(&mut self) -> Option<u16> {
@@ -641,8 +642,11 @@ fn vp3(data: &[u8]) -> Option<Vec<Block>> {
     let mut blocks = Vec::new();
     for bi in 0..n {
         r.take(3)?;
-        let len = r.be32()? as usize;
-        let end = r.i + len;
+        let len = r.be32()?;
+        if len < 0 {
+            return None;
+        }
+        let end = r.i.checked_add(len as usize)?;
         let sx = r.be32()? as f32 / 100.0;
         let sy = -(r.be32()? as f32 / 100.0);
         let (mut x, mut y) = (sx + cx, sy + cy);

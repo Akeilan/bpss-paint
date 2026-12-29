@@ -1,8 +1,10 @@
 //! From-scratch PNG decoder (all colour types, bit depths 1-16, Adam7) and encoder
 //! (palette when it fits, otherwise RGB/RGBA; adaptive per-row filtering).
 
-use crate::deflate::{crc32_update, zlib_compress, zlib_decompress_sized};
+use crate::deflate::{crc32_update, zlib_compress, zlib_decompress_limited};
 use std::collections::HashMap;
+
+const MAX_PIXELS: usize = 100_000_000;
 
 pub struct Image {
     pub w: usize,
@@ -84,7 +86,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     if !have_ihdr || w == 0 || h == 0 {
         return Err("PNG: missing or empty header".into());
     }
-    if w > 32768 || h > 32768 {
+    if w > 32768 || h > 32768 || w.checked_mul(h).map_or(true, |px| px > MAX_PIXELS) {
         return Err("PNG: image is too large".into());
     }
     let channels = match ctype {
@@ -100,13 +102,22 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     }
     let bpp_bits = channels * depth as usize;
     let fbpp = (bpp_bits / 8).max(1);
-    let raw = zlib_decompress_sized(&idat, h * (w * bpp_bits / 8 + 2))?;
-    let mut px = vec![0u8; w * h * 4];
     let passes: Vec<(usize, usize, usize, usize)> = if interlace == 1 {
         vec![(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
     } else {
         vec![(0, 0, 1, 1)]
     };
+    let mut max_raw = 0usize;
+    for &(x0, y0, dx, dy) in &passes {
+        if x0 < w && y0 < h {
+            let pw = (w - x0 + dx - 1) / dx;
+            let ph = (h - y0 + dy - 1) / dy;
+            let rowbytes = (pw * bpp_bits + 7) / 8;
+            max_raw = max_raw.saturating_add(ph.saturating_mul(rowbytes.saturating_add(1)));
+        }
+    }
+    let raw = zlib_decompress_limited(&idat, max_raw, max_raw)?;
+    let mut px = vec![0u8; w * h * 4];
     let mut rp = 0usize;
     for (x0, y0, dx, dy) in passes {
         if x0 >= w || y0 >= h {

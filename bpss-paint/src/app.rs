@@ -613,7 +613,7 @@ impl DrawApp {
     }
 
     pub fn window_title(&self) -> String {
-        format!("{}{} - Paint", if self.dirty() { "*" } else { "" }, self.doc_name())
+        format!("{}{} - BPSS Paint", if self.dirty() { "*" } else { "" }, self.doc_name())
     }
 
     pub fn layout(&mut self) {
@@ -3315,7 +3315,7 @@ impl DrawApp {
                 self.doc.label_last(label);
             }
             ("stabilizer", "ok") => {
-                let n = |id: &str| d.value(id).trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 100.0).round() as u8;
+                let n = |id: &str| d.value(id).trim().replace(',', ".").parse::<f32>().unwrap_or(0.0).clamp(0.0, 100.0).round() as u8;
                 let slot = self.stab_slot();
                 self.stab[slot] = [n("a"), n("b"), n("c")];
             }
@@ -3890,7 +3890,7 @@ impl DrawApp {
     pub fn request(&mut self, after: After) {
         if self.dirty() {
             self.dialog = Some(
-                Dialog::new("unsaved", "Paint")
+                Dialog::new("unsaved", "BPSS Paint")
                     .note(&format!("Save changes to \"{}\"?", self.doc_name()))
                     .button("save", "Save")
                     .button("discard", "Don't Save")

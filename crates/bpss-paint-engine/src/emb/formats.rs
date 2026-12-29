@@ -218,7 +218,7 @@ fn write_pec(w: &mut W, p: &Plan, s: &[(i32, i32, u8)], name: &str) -> Vec<u8> {
         match c.2 {
             ST => {
                 if jumping {
-                    if dx != 0 && dy != 0 {
+                    if dx != 0 || dy != 0 {
                         pec_value(w, 0, false, 0);
                         pec_value(w, 0, false, 0);
                     }
@@ -642,15 +642,16 @@ impl<'a> R<'a> {
         Some(self.u16()? as u32 | (self.u16()? as u32) << 16)
     }
     fn skip(&mut self, n: usize) {
-        self.i += n;
+        self.i = self.i.saturating_add(n);
     }
     fn str8(&mut self) -> Option<String> {
         let n = self.u8()? as usize;
         if n == 0 {
             return Some(String::new());
         }
-        let s = self.b.get(self.i..self.i + n)?;
-        self.i += n;
+        let end = self.i.checked_add(n)?;
+        let s = self.b.get(self.i..end)?;
+        self.i = end;
         Some(String::from_utf8_lossy(s).into_owned())
     }
 }

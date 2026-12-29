@@ -269,6 +269,6 @@ fn main() {
         std::process::exit(code);
     }
     let icon = bpss_kit::icons::render_svg(icons::app_icon_svg(), 64, 64).map(|pm| Image { w: 64, h: 64, rgba: bpss_kit::gfx::rgba_from_pixmap(&pm) });
-    let code = run(a, WindowSpec { title: "Paint".into(), app_id: "org.bpss.Paint".into(), width: 1280, height: 800, icon });
+    let code = run(a, WindowSpec { title: "BPSS Paint".into(), app_id: "org.bpss.Paint".into(), width: 1280, height: 800, icon });
     std::process::exit(code);
 }

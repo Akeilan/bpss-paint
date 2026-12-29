@@ -125,7 +125,7 @@ fn attr(tag: &str, key: &str) -> Option<String> {
 
 pub fn load(data: &[u8]) -> Result<Doc, String> {
     let z = ZipReader::open(data)?;
-    let xml_bytes = z.read("stack.xml")?;
+    let xml_bytes = z.read_limited("stack.xml", 16 << 20)?;
     let xml = String::from_utf8_lossy(&xml_bytes).into_owned();
     let img_start = xml.find("<image").ok_or("OpenRaster: no <image> element")?;
     let img_end = xml[img_start..].find('>').ok_or("OpenRaster: bad <image>")? + img_start;

@@ -203,14 +203,25 @@ fn fixed_tables() -> (Huff, Huff) {
     (Huff::build(&l).unwrap(), Huff::build(&d).unwrap())
 }
 
+/// Maximum bytes pre-allocated from an untrusted size hint.
+const MAX_PREALLOC: usize = 16 << 20;
+/// Default ceiling for unbounded inflate calls (512 MiB).
+const DEFAULT_MAX_OUT: usize = 512 << 20;
+
 /// Decode a raw DEFLATE stream.
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
-    inflate_sized(data, 0)
+    inflate_limited(data, 0, DEFAULT_MAX_OUT)
 }
 
 /// Decode a raw DEFLATE stream with an output capacity hint.
 pub fn inflate_sized(data: &[u8], hint: usize) -> Result<Vec<u8>, String> {
-    let mut out: Vec<u8> = Vec::with_capacity(if hint > 0 { hint } else { data.len() * 4 });
+    inflate_limited(data, hint, DEFAULT_MAX_OUT)
+}
+
+/// Decode a raw DEFLATE stream, clamping the pre-allocation hint and refusing output past `max_out`.
+pub fn inflate_limited(data: &[u8], hint: usize, max_out: usize) -> Result<Vec<u8>, String> {
+    let cap = if hint > 0 { hint } else { data.len().saturating_mul(4) }.min(max_out).min(MAX_PREALLOC);
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
     let mut br = BitReader::new(data);
     loop {
         let last = br.bits(1)?;
@@ -223,6 +234,9 @@ pub fn inflate_sized(data: &[u8], hint: usize) -> Result<Vec<u8>, String> {
                 if len != (!nlen & 0xffff) {
                     return Err("deflate: stored block length mismatch".into());
                 }
+                if out.len().checked_add(len).map_or(true, |n| n > max_out) {
+                    return Err("deflate: output exceeds limit".into());
+                }
                 // drain whole bytes still sitting in the bit buffer, then bulk copy
                 let mut remaining = len;
                 while remaining > 0 && br.cnt >= 8 {
@@ -230,11 +244,12 @@ pub fn inflate_sized(data: &[u8], hint: usize) -> Result<Vec<u8>, String> {
                     remaining -= 1;
                 }
                 if remaining > 0 {
-                    if br.pos + remaining > br.data.len() {
+                    let end = br.pos.checked_add(remaining).ok_or("deflate: stored block truncated")?;
+                    if end > br.data.len() {
                         return Err("deflate: stored block truncated".into());
                     }
-                    out.extend_from_slice(&br.data[br.pos..br.pos + remaining]);
-                    br.pos += remaining;
+                    out.extend_from_slice(&br.data[br.pos..end]);
+                    br.pos = end;
                 }
             }
             1 | 2 => {
@@ -246,6 +261,9 @@ pub fn inflate_sized(data: &[u8], hint: usize) -> Result<Vec<u8>, String> {
                 loop {
                     let sym = lit.decode(&mut br)?;
                     if sym < 256 {
+                        if out.len() >= max_out {
+                            return Err("deflate: output exceeds limit".into());
+                        }
                         out.push(sym as u8);
                     } else if sym == 256 {
                         break;
@@ -262,6 +280,9 @@ pub fn inflate_sized(data: &[u8], hint: usize) -> Result<Vec<u8>, String> {
                         let d = DIST_BASE[ds] as usize + br.bits(DIST_EXTRA[ds] as u32)? as usize;
                         if d > out.len() {
                             return Err("deflate: distance too far back".into());
+                        }
+                        if out.len().checked_add(len).map_or(true, |n| n > max_out) {
+                            return Err("deflate: output exceeds limit".into());
                         }
                         let start = out.len() - d;
                         if d >= len {
@@ -337,10 +358,14 @@ fn read_dynamic(br: &mut BitReader) -> Result<(Huff, Huff), String> {
 
 /// Decode a zlib stream (header + deflate + Adler-32 trailer, checksum verified).
 pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
-    zlib_decompress_sized(data, 0)
+    zlib_decompress_limited(data, 0, DEFAULT_MAX_OUT)
 }
 
 pub fn zlib_decompress_sized(data: &[u8], hint: usize) -> Result<Vec<u8>, String> {
+    zlib_decompress_limited(data, hint, DEFAULT_MAX_OUT)
+}
+
+pub fn zlib_decompress_limited(data: &[u8], hint: usize, max_out: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 {
         return Err("zlib: stream too short".into());
     }
@@ -352,7 +377,7 @@ pub fn zlib_decompress_sized(data: &[u8], hint: usize) -> Result<Vec<u8>, String
     if flg & 0x20 != 0 {
         return Err("zlib: preset dictionaries are not supported".into());
     }
-    let out = inflate_sized(&data[2..], hint)?;
+    let out = inflate_limited(&data[2..], hint, max_out)?;
     // Adler check is advisory: a few writers emit broken trailers; the pixel data is still valid.
     Ok(out)
 }
